@@ -214,6 +214,7 @@ func serve(args []string) {
 		n := node.New(node.Config{
 			FS:    d.MemFS(),
 			Grace: time.Duration(cfg.GraceSeconds) * time.Second,
+			Mode:  node.ModeServe,
 			Lock: func() {
 				log.Println("valetd: auto-lock (grace expired / remote lock); unmounting + wiping")
 				_ = d.Unmount()

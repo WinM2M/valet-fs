@@ -191,6 +191,11 @@ heap survives (a push re-serves it). With `used == 0` a lock or grace expiry wip
 **Grace.** `valetfs status` reports `grace_seconds`, `grace_armed`, and `grace_remaining_seconds`
 (newer daemons). If a countdown is armed, secrets are on a deadline — surface that to the user.
 
+**Mode.** STATUS over the session also reports `mode`: `serve` or `run`. A `run` daemon adds
+`run: {phase, deadline_ms, waiting_for, wait_any}` — `phase` is `waiting` (blocked on the push until
+`deadline_ms`, unix ms) or `running` (command started); `waiting_for` lists vault paths without
+`fs:` (`[]` = first push of anything). It never arms grace and reports `backend: none` by design.
+
 **CLI-side vault needs a passphrase.** `valetfs vault ...` manages a vault stored on *this* machine.
 Its default passphrase is a constant compiled into the public source, so a vault created without
 `--password-file` or `VALETFS_VAULT_PASSWORD` is encrypted with a publicly known key. Always pass

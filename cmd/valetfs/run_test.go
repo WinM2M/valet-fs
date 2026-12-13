@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -533,5 +534,94 @@ func TestDurationValue(t *testing.T) {
 		if err := v.Set(bad); err == nil {
 			t.Errorf("%q should be rejected", bad)
 		}
+	}
+}
+
+// statusConn is a transport.Conn that lets a test ask a node for STATUS the way
+// the app does, and read the reply.
+type statusConn struct {
+	onData func([]byte)
+	sent   chan []byte
+}
+
+func (c *statusConn) OnData(f func([]byte)) { c.onData = f }
+func (c *statusConn) OnOpen(func())         {}
+func (c *statusConn) OnClose(func())        {}
+func (c *statusConn) Close() error          { return nil }
+func (c *statusConn) Send(b []byte) error   { c.sent <- b; return nil }
+
+func (c *statusConn) status(t *testing.T) map[string]any {
+	t.Helper()
+	req, _ := json.Marshal(rpc.NewRequest(rpc.MethodStatus, nil))
+	c.onData(req)
+	select {
+	case b := <-c.sent:
+		m, err := rpc.Decode(b)
+		if err != nil || !m.OK {
+			t.Fatalf("STATUS reply: %v %s", err, m.Err)
+		}
+		return m.Result
+	case <-time.After(2 * time.Second):
+		t.Fatal("no STATUS reply")
+	}
+	return nil
+}
+
+// The app tells a one-shot run apart from a serve daemon by STATUS: mode "run",
+// phase "waiting" with the deadline the task will actually time out at and the
+// awaited paths in manifest form (no "fs:"), then phase "running" once the push
+// has arrived.
+func TestRunStatusReportsPhaseDeadlineAndPaths(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.NoServe = true
+	d := startRunDaemon(t, cfg)
+
+	waitFor := []string{"fs:/keys/token.txt", "keys/other.txt"}
+	deadline := time.Now().Add(5 * time.Second)
+	progress := newRunProgress(waitFor, false, deadline)
+	n := node.New(node.Config{FS: d.MemFS(), Mode: node.ModeRun, RunInfo: progress.info, Mounted: d.Mounted})
+	conn := &statusConn{sent: make(chan []byte, 1)}
+	n.Attach(conn)
+
+	task := &runTask{
+		FS: d.MemFS(), Addr: d.ControlAddr(), Token: cfg.ControlToken,
+		WaitFor: waitFor, Timeout: 5 * time.Second, Deadline: deadline, Progress: progress,
+		Out: io.Discard, ErrOut: io.Discard, Shutdown: d.Shutdown, Poll: 10 * time.Millisecond,
+	}
+	done := make(chan error, 1)
+	go func() { _, err := task.Run(context.Background()); done <- err }()
+
+	time.Sleep(50 * time.Millisecond)
+	st := conn.status(t)
+	if st["mode"] != "run" {
+		t.Fatalf("mode = %v, want run", st["mode"])
+	}
+	run, _ := st["run"].(map[string]any)
+	if run["phase"] != "waiting" {
+		t.Fatalf("phase while waiting = %v", run["phase"])
+	}
+	if got, _ := run["deadline_ms"].(float64); int64(got) != deadline.UnixMilli() {
+		t.Fatalf("deadline_ms = %v, want %d", run["deadline_ms"], deadline.UnixMilli())
+	}
+	wf, _ := run["waiting_for"].([]any)
+	if len(wf) != 2 || wf[0] != "/keys/token.txt" || wf[1] != "/keys/other.txt" {
+		t.Fatalf("waiting_for = %#v, want manifest paths without fs:", run["waiting_for"])
+	}
+	if run["wait_any"] != false {
+		t.Fatalf("wait_any = %v", run["wait_any"])
+	}
+	if st["grace_armed"] != false {
+		t.Fatalf("grace_armed = %v in run mode", st["grace_armed"])
+	}
+
+	_ = d.MemFS().MkdirAll("/keys", 0o755)
+	_ = d.MemFS().Write("/keys/token.txt", []byte("a"), 0o600)
+	_ = d.MemFS().Write("/keys/other.txt", []byte("b"), 0o600)
+	if err := <-done; err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	run, _ = conn.status(t)["run"].(map[string]any)
+	if run["phase"] != "running" {
+		t.Fatalf("phase after the wait = %v, want running", run["phase"])
 	}
 }

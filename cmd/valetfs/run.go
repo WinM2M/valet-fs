@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -146,9 +147,20 @@ func run(args []string) {
 		os.Exit(1)
 	}
 
+	// The wait's clock starts here, before the node can answer STATUS, so the
+	// first STATUS the app sees already carries the real deadline and the task
+	// below times out at exactly the instant the app is counting down to.
+	deadline := time.Now().Add(spec.timeout)
+	progress := newRunProgress(spec.waitFor, spec.waitAny, deadline)
+
 	n := node.New(node.Config{
 		FS:    d.MemFS(),
 		Grace: time.Duration(cfg.GraceSeconds) * time.Second,
+		// Mode run makes STATUS say what this process is (instead of looking like
+		// a serve daemon on a host with no frontend) and keeps hub presence from
+		// arming a grace countdown; RunInfo feeds the app's waiting banner.
+		Mode:    node.ModeRun,
+		RunInfo: progress.info,
 		Lock: func() {
 			// An explicit LOCK from the app still means what it means: wipe. The
 			// wait below then times out, which is the honest report.
@@ -200,6 +212,8 @@ func run(args []string) {
 		WaitFor:  spec.waitFor,
 		WaitAny:  spec.waitAny,
 		Timeout:  spec.timeout,
+		Deadline: deadline,
+		Progress: progress,
 		Bindings: spec.bindings,
 		Argv:     spec.argv,
 		KeepNL:   spec.keepNL,
@@ -457,6 +471,13 @@ type runTask struct {
 	WaitFor []string
 	WaitAny bool
 	Timeout time.Duration
+	// Deadline, when set, is when the wait gives up, overriding now+Timeout. The
+	// caller sets it when it has already told someone (STATUS) what the deadline
+	// is, so the two cannot drift apart.
+	Deadline time.Time
+	// Progress, when set, is told when the wait starts and ends so STATUS can
+	// report the phase. Optional; tests without a node leave it nil.
+	Progress *runProgress
 	// Bindings and Argv are the exec half, already parsed. A nil Argv means
 	// report mode.
 	Bindings []execBinding
@@ -501,7 +522,11 @@ func (t *runTask) Run(ctx context.Context) (int, error) {
 		}()
 	}
 
-	deadline := time.Now().Add(t.Timeout)
+	deadline := t.Deadline
+	if deadline.IsZero() {
+		deadline = time.Now().Add(t.Timeout)
+	}
+	t.Progress.waiting(deadline)
 	for !baseline.satisfied(t.FS, t.WaitFor, t.WaitAny) {
 		if !time.Now().Before(deadline) {
 			if len(t.WaitFor) == 0 {
@@ -517,6 +542,11 @@ func (t *runTask) Run(ctx context.Context) (int, error) {
 		case <-time.After(poll):
 		}
 	}
+
+	// The wait is over. "running" from here on, in report mode too: the
+	// countdown no longer applies and the process is about to exit, which is
+	// what the app takes as completion.
+	t.Progress.running()
 
 	if t.Argv == nil {
 		// Report mode: names and sizes, never contents. This is the answer to
@@ -613,4 +643,59 @@ func namedEntries(fs *vfs.MemFS, paths []string) []vfs.ManifestEntry {
 		}
 	}
 	return out
+}
+
+// runProgress is the one-shot run's state as STATUS reports it. The task writes
+// it from its own goroutine while the node reads it from the transport's, hence
+// the lock.
+type runProgress struct {
+	mu         sync.Mutex
+	phase      string
+	deadline   time.Time
+	waitingFor []string
+	waitAny    bool
+}
+
+// newRunProgress starts in the waiting phase with the paths normalised to the
+// manifest form the app already uses ("/keys/aws.env"): the app compares them
+// against its own vault listing, which never carries the CLI's "fs:" prefix.
+func newRunProgress(waitFor []string, waitAny bool, deadline time.Time) *runProgress {
+	paths := make([]string, 0, len(waitFor))
+	for _, p := range waitFor {
+		paths = append(paths, "/"+toFSPathArg(p))
+	}
+	return &runProgress{phase: node.RunPhaseWaiting, deadline: deadline, waitingFor: paths, waitAny: waitAny}
+}
+
+// waiting (re)enters the waiting phase with the given deadline. Nil-safe.
+func (p *runProgress) waiting(deadline time.Time) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.phase, p.deadline = node.RunPhaseWaiting, deadline
+	p.mu.Unlock()
+}
+
+// running marks the wait as over. Nil-safe.
+func (p *runProgress) running() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.phase = node.RunPhaseRunning
+	p.mu.Unlock()
+}
+
+// info is the node.Config.RunInfo callback. It returns a copy so the node never
+// holds a slice this struct could later change.
+func (p *runProgress) info() *node.RunInfo {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return &node.RunInfo{
+		Phase:      p.phase,
+		Deadline:   p.deadline,
+		WaitingFor: append([]string{}, p.waitingFor...),
+		WaitAny:    p.waitAny,
+	}
 }
