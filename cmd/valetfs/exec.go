@@ -180,7 +180,23 @@ func runExec(client *http.Client, base, token string, args []string) error {
 		}
 		return err
 	}
+	code, err := execChild(client, base, token, bindings, argv, keepNL)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		// Pass the child's verdict through unchanged. A wrapper that flattens
+		// exit codes breaks every `... && next-step` above it.
+		os.Exit(code)
+	}
+	return nil
+}
 
+// execChild injects the bindings and runs argv, returning the code the child
+// exited with instead of exiting this process. `exec` turns that into its own
+// exit; the one-shot mode has to shut the daemon down (and wipe) first, so it
+// needs the number, not the exit.
+func execChild(client *http.Client, base, token string, bindings []execBinding, argv []string, keepNL bool) (int, error) {
 	env := os.Environ()
 	var tmpDir string
 	var tmpFiles []string
@@ -199,12 +215,12 @@ func runExec(client *http.Client, base, token string, args []string) error {
 
 	for _, b := range bindings {
 		if isHostPath(b.path) {
-			return hintVaultPath("exec", b.path)
+			return 0, hintVaultPath("exec", b.path)
 		}
 		fsPath := toFSPathArg(b.path)
 		body, err := fetchVaultFile(client, base, token, fsPath)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		switch b.kind {
 		case execKindEnvFile:
@@ -212,11 +228,11 @@ func runExec(client *http.Client, base, token string, args []string) error {
 			if err != nil {
 				// The overwhelmingly common cause is a file holding one bare
 				// value, so name the fix instead of just reporting the line.
-				return fmt.Errorf("%s: %w. If it holds a bare value rather than "+
+				return 0, fmt.Errorf("%s: %w. If it holds a bare value rather than "+
 					"KEY=VALUE lines, use --as NAME=%s", b.path, err, b.path)
 			}
 			if len(vars) == 0 {
-				return fmt.Errorf("%s: no KEY=VALUE lines found; "+
+				return 0, fmt.Errorf("%s: no KEY=VALUE lines found; "+
 					"use --as NAME=%s if it holds a bare value", b.path, b.path)
 			}
 			env = append(env, vars...)
@@ -226,7 +242,7 @@ func runExec(client *http.Client, base, token string, args []string) error {
 			if tmpDir == "" {
 				d, onDisk, err := privateTempDir()
 				if err != nil {
-					return err
+					return 0, err
 				}
 				tmpDir = d
 				if onDisk {
@@ -245,11 +261,11 @@ func runExec(client *http.Client, base, token string, args []string) error {
 			// fs:/keys/stage/sa.json — do not collide.
 			sub := filepath.Join(tmpDir, strconv.Itoa(len(tmpFiles)))
 			if err := os.Mkdir(sub, 0o700); err != nil {
-				return fmt.Errorf("exec: --as-file: %w", err)
+				return 0, fmt.Errorf("exec: --as-file: %w", err)
 			}
 			dst := filepath.Join(sub, path.Base(fsPath))
 			if err := writeSecretFile(dst, body); err != nil {
-				return err
+				return 0, err
 			}
 			tmpFiles = append(tmpFiles, dst)
 			env = append(env, b.name+"="+dst)
@@ -262,7 +278,7 @@ func runExec(client *http.Client, base, token string, args []string) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("exec %s: %w", argv[0], err)
+		return 0, fmt.Errorf("exec %s: %w", argv[0], err)
 	}
 
 	// The child is in our process group, so the terminal already delivered
@@ -293,8 +309,6 @@ func runExec(client *http.Client, base, token string, args []string) error {
 
 	if waitErr != nil {
 		if ee, ok := waitErr.(*exec.ExitError); ok {
-			// Pass the child's verdict through unchanged. A wrapper that
-			// flattens exit codes breaks every `... && next-step` above it.
 			// ExitCode() is -1 when a signal killed the child, so report
 			// 128+signal the way a shell does rather than exiting 255.
 			code := ee.ExitCode()
@@ -305,11 +319,11 @@ func runExec(client *http.Client, base, token string, args []string) error {
 					code = 1
 				}
 			}
-			os.Exit(code)
+			return code, nil
 		}
-		return waitErr
+		return 0, waitErr
 	}
-	return nil
+	return 0, nil
 }
 
 // fetchVaultFile reads a vault file into memory. Errors name the path and never

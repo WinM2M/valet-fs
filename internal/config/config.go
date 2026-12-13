@@ -49,8 +49,12 @@ type Config struct {
 	// Only diffs (no plaintext token bodies) are written here.
 	GitTempDir string
 
-	// QuotaBytes is the per-cluster size limit enforced by the VFS.
+	// QuotaBytes is the per-cluster size limit enforced by the VFS. It is
+	// derived from QuotaMB, which is what --quota-mb sets.
 	QuotaBytes int64
+
+	// QuotaMB is the --quota-mb flag value, in megabytes.
+	QuotaMB int64
 
 	// RecordRuntimeState controls whether runtime.json is updated.
 	RecordRuntimeState bool
@@ -82,6 +86,17 @@ type Config struct {
 	// host. The session token travels in the connect URL, so this hands the
 	// session to anyone on the path; it must be asked for explicitly.
 	InsecureSignaling bool
+
+	// NoServe starts the process without any host-visible frontend: no FUSE
+	// mount, no WebDAV server. The one-shot mode uses it because its only
+	// reader is the child process it execs, and a socket serving every secret
+	// for the length of one command is exposure with no purpose.
+	NoServe bool
+
+	// NoRuntimeState keeps the daemon from writing runtime.json. Two daemons
+	// sharing a runtime directory overwrite each other's address and token, so
+	// a short-lived one should stay out of that file entirely.
+	NoRuntimeState bool
 }
 
 // Load parses CLI flags and merges environment variables (.env supported).
@@ -90,7 +105,21 @@ func Load(args []string) (*Config, error) {
 	_ = godotenv.Load()
 
 	fs := flag.NewFlagSet("valetd", flag.ContinueOnError)
+	cfg := Bind(fs)
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	if err := cfg.Finish(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
 
+// Bind registers the daemon's flags on fs and returns the Config they fill. A
+// command that needs extra flags of its own (the one-shot mode adds the wait
+// and exec ones) registers them on the same set, so every flag a person can
+// pass to `serve` also works there without a second copy to fall out of date.
+func Bind(fs *flag.FlagSet) *Config {
 	cfg := &Config{}
 	fs.BoolVar(&cfg.Dev, "dev", false, "Run in development mode (no WebRTC, local HTTP control API)")
 	fs.StringVar(&cfg.MountPoint, "mount", defaultEnv("VALETFS_MOUNT", defaultMount()), "VFS mount point")
@@ -109,30 +138,34 @@ func Load(args []string) (*Config, error) {
 	fs.StringVar(&cfg.AuthorizedVaultsFile, "authorized-vaults", defaultEnv("VALETFS_AUTHORIZED_VAULTS", defaultAuthorizedVaults()), "File listing vault identities this daemon accepts")
 	fs.BoolVar(&cfg.InsecureSignaling, "insecure-signaling", defaultEnvBool("VALETFS_INSECURE_SIGNALING", false), "Allow a plaintext hub on a non-loopback host (the session token travels in the clear)")
 	fs.StringVar(&cfg.ResumeKeyFile, "resume-key-file", defaultEnv("VALETFS_RESUME_KEY_FILE", ""), "Persist the daemon X25519 key here so a restart rejoins the same session (starts locked; off by default)")
+	fs.BoolVar(&cfg.NoServe, "no-serve", defaultEnvBool("VALETFS_NO_SERVE", false), "Do not mount FUSE or start WebDAV (the child process is the only reader)")
+	fs.BoolVar(&cfg.NoRuntimeState, "no-runtime-state", defaultEnvBool("VALETFS_NO_RUNTIME_STATE", false), "Do not write runtime.json")
 
-	var quotaMB int64
-	fs.Int64Var(&quotaMB, "quota-mb", 5, "Cluster quota in megabytes")
+	fs.Int64Var(&cfg.QuotaMB, "quota-mb", 5, "Cluster quota in megabytes")
+	return cfg
+}
 
-	if err := fs.Parse(args); err != nil {
-		return nil, err
-	}
-	cfg.QuotaBytes = quotaMB * 1024 * 1024
+// Finish applies the defaults and checks that depend on more than one flag.
+// Split from Bind so a caller that parses extra flags still gets the same
+// validation as `serve`.
+func (cfg *Config) Finish() error {
+	cfg.QuotaBytes = cfg.QuotaMB * 1024 * 1024
 	if cfg.JoinKey != "" {
 		cfg.Transport = "ws" // reverse-join is a ws-only flow
 	}
 
 	if cfg.MountPoint == "" {
-		return nil, fmt.Errorf("mount point must not be empty")
+		return fmt.Errorf("mount point must not be empty")
 	}
 	if cfg.ControlToken == "" {
 		tok, err := randomToken(16)
 		if err != nil {
-			return nil, fmt.Errorf("generate control token: %w", err)
+			return fmt.Errorf("generate control token: %w", err)
 		}
 		cfg.ControlToken = tok
 	}
-	cfg.RecordRuntimeState = cfg.DevAPIAddr == "127.0.0.1:0"
-	return cfg, nil
+	cfg.RecordRuntimeState = cfg.DevAPIAddr == "127.0.0.1:0" && !cfg.NoRuntimeState
+	return nil
 }
 
 func defaultEnv(key, fallback string) string {

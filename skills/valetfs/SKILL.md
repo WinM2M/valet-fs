@@ -125,6 +125,23 @@ valetfs serve --join <KEY> \
 Running a **second** daemon alongside an existing one: give it its own `--runtime-dir`, `--mount`,
 `--git-dir`, and `--resume-key-file`, or the two will fight over the same runtime state. See §4.
 
+### 2a. If one command is all you get: `valetfs run`
+
+Where nothing may stay running after your turn — one command per container, a CI step, a
+sandbox — use the one-shot form instead of a background daemon:
+
+```sh
+valetfs run --join <KEY> --wait-for fs:/keys/aws.env --timeout 2m \
+  fs:/keys/aws.env -- aws s3 ls s3://bucket
+```
+
+It joins, waits for the named paths to be pushed, runs the command with them injected, wipes, and
+exits with the command's exit code (`3` = nothing arrived in time). Without a command it prints
+which paths arrived and their sizes — never values — and exits 0.
+
+Do not background `run` and poll `valetfs ls`: it writes no `runtime.json`, so the CLI cannot
+find it. `serve` is the mode for that.
+
 ---
 
 ## 3. Putting files into the vault
@@ -199,7 +216,7 @@ session, not just the local pairing. Never suggest it as a troubleshooting step.
 ## 6. Reference
 
 - Repository: <https://github.com/winm2m/valet-fs> — see `AGENTS.md` there
-- In the tool: `valetfs --help`, `valetfs exec --help`, `valetfs setup-claude --help`
+- In the tool: `valetfs --help`, `valetfs exec --help`, `valetfs run --help`, `valetfs setup-claude --help`
 - Plain-text summary: <https://winm2m.github.io/valet-fs/llms.txt>
 - Install CLI: `curl -fsSL https://winm2m.github.io/valet-fs/install.sh | bash`
 - Update this skill: `curl -fsSL https://winm2m.github.io/valet-fs/install-skill.sh | bash`

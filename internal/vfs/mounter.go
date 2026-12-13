@@ -12,3 +12,19 @@ type Mounter interface {
 	// (unsupported platform).
 	Backend() string
 }
+
+// noMounter serves nothing at all.
+//
+// It exists for the one-shot mode (`valetfs run`): the only reader of that
+// daemon's memory is the child process it execs, so neither a kernel mount nor a
+// loopback HTTP server has anything to do. Starting either one would hold a
+// socket open, on a port, serving every secret, for the length of one command
+// and no longer — exposure with no purpose.
+type noMounter struct{}
+
+// NopMounter returns a Mounter that never serves anything.
+func NopMounter() Mounter { return &noMounter{} }
+
+func (*noMounter) Mount(string) error { return nil }
+func (*noMounter) Unmount() error     { return nil }
+func (*noMounter) Backend() string    { return "none" }

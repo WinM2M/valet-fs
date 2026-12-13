@@ -30,14 +30,11 @@ import (
 
 	"github.com/anomalyco/valet-fs/internal/config"
 	"github.com/anomalyco/valet-fs/internal/daemon"
-	"github.com/anomalyco/valet-fs/internal/e2ee"
 	"github.com/anomalyco/valet-fs/internal/hardening"
 	"github.com/anomalyco/valet-fs/internal/node"
 	"github.com/anomalyco/valet-fs/internal/session"
-	"github.com/anomalyco/valet-fs/internal/transport/ws"
 	"github.com/anomalyco/valet-fs/internal/vfs"
 	"github.com/anomalyco/valet-fs/internal/webrtc"
-	"github.com/mdp/qrterminal/v3"
 )
 
 type runtimeState struct {
@@ -94,6 +91,9 @@ func main() {
 		switch os.Args[1] {
 		case "serve":
 			serve(os.Args[2:])
+			return
+		case "run":
+			run(os.Args[2:])
 			return
 		case "hub":
 			if err := runHub(os.Args[2:]); err != nil {
@@ -207,110 +207,9 @@ func serve(args []string) {
 		log.Println("valetd: starting in DEV mode (no WebRTC)")
 	} else if cfg.Transport == "ws" {
 		log.Println("valetd: starting in PRODUCTION mode (ws transport)")
-		// Applies to the signaling URL from config and to the one carried inside
-		// a --join key, which is supplied by whoever wrote that key.
-		ws.SetAllowInsecure(cfg.InsecureSignaling)
-		var kp *e2ee.KeyPair
-		var err error
-		if cfg.ResumeKeyFile != "" {
-			var reused bool
-			kp, reused, err = e2ee.LoadOrGenerate(cfg.ResumeKeyFile)
-			if err != nil {
-				log.Fatalf("valetd: e2ee key file: %v", err)
-			}
-			if reused {
-				log.Println("valetd: reusing the persisted E2EE key (session identity preserved)")
-			}
-		} else if kp, err = e2ee.Generate(); err != nil {
-			log.Fatalf("valetd: e2ee keygen: %v", err)
-		}
-
-		// The v2 identity is a separate key in a separate file. Same curve as the
-		// v1 one, which is what makes sharing tempting; sharing would mean a flaw
-		// in either protocol is not confined to that protocol.
-		noiseKeyPath := ""
-		if cfg.ResumeKeyFile != "" {
-			noiseKeyPath = cfg.ResumeKeyFile + ".noise"
-		}
-		staticKey, reusedStatic, err := session.LoadOrGenerateStatic(noiseKeyPath)
+		link, err := openWSDaemon(cfg, d, wsOptions{})
 		if err != nil {
-			log.Fatalf("valetd: noise key file: %v", err)
-		}
-		if reusedStatic {
-			log.Println("valetd: reusing the persisted v2 identity")
-		}
-		// A public fingerprint, safe in scrollback. A CLI vault asks the person
-		// to compare it, since the hub that relays the key is not trusted.
-		fmt.Printf("Daemon identity fingerprint: %s\n", session.Fingerprint(staticKey.Public))
-
-		authorized, err := session.OpenAuthorizedVaults(cfg.AuthorizedVaultsFile)
-		if err != nil {
-			log.Fatalf("valetd: authorized vaults: %v", err)
-		}
-		var rawConn *ws.Conn
-		var sid, daemonToken, signaling string
-		var joinAuthorized [][]byte
-		if cfg.JoinKey != "" {
-			// Reverse flow: the app pre-created the session; join it as the daemon.
-			key, err := decodeJoinKey(cfg.JoinKey)
-			if err != nil {
-				log.Fatalf("valetd: invalid --join key: %v", err)
-			}
-			sid, daemonToken = key.SID, key.Token
-			signaling = key.Signaling
-			if signaling == "" {
-				signaling = cfg.SignalingURL
-			}
-			// A connection key that names its vault authorises exactly that one.
-			// This is the reverse flow's advantage over the QR flow: the user
-			// carried the key here, so nothing has to be taken on trust from the
-			// hub, and there is no first-contact window to get wrong.
-			if key.VaultPub != "" {
-				pub, perr := session.ParsePub(key.VaultPub)
-				if perr != nil {
-					log.Fatalf("valetd: invalid vault key in --join: %v", perr)
-				}
-				joinAuthorized = [][]byte{pub}
-				log.Println("valetd: the connection key names its vault; only that identity is accepted")
-			}
-			if err := ws.PublishPub(signaling, sid, daemonToken, kp.PubB64(), session.PubB64(staticKey.Public)); err != nil {
-				log.Fatalf("valetd: publish pubkey: %v", err)
-			}
-			rawConn, err = ws.JoinDaemon(signaling, sid, daemonToken)
-			if err != nil {
-				log.Fatalf("valetd: join session: %v", err)
-			}
-			fmt.Printf("Joined session: %s\n", sid)
-			fmt.Println("The ValetFS app can now push secrets and control this daemon (E2EE).")
-		} else {
-			signaling = cfg.SignalingURL
-			claimSecret, err := ws.NewClaimSecret()
-			if err != nil {
-				log.Fatalf("valetd: claim secret: %v", err)
-			}
-			rawConn, sid, err = ws.DialDaemon(signaling, kp.PubB64(), session.PubB64(staticKey.Public), claimSecret)
-			if err != nil {
-				log.Fatalf("valetd: ws dial: %v", err)
-			}
-			daemonToken = rawConn.Token()
-			// The QR carries the E2EE public key (authenticated out of band by the
-			// scan), the session id, the signaling URL — and the claim secret.
-			//
-			// The secret is in the QR and NOWHERE ELSE. Printing it as text, the
-			// way the session id is printed below, would put it in scrollback,
-			// log files, CI output and an agent's transcript, and the point of it
-			// is that the only practical way to obtain it is to look at this
-			// screen. That is what turns "I am standing in front of this machine"
-			// into something the daemon can act on rather than something only the
-			// person holding the phone knows.
-			qrPayload, _ := json.Marshal(map[string]any{
-				"v": 1, "sid": sid, "signaling": signaling, "pub": kp.PubB64(),
-				"pub2": session.PubB64(staticKey.Public), "claim": claimSecret,
-			})
-			qrterminal.GenerateHalfBlock(string(qrPayload), qrterminal.L, os.Stdout)
-			fmt.Printf("Session ID: %s\n", sid)
-			fmt.Println("Scan with the ValetFS mobile app to pair (E2EE).")
-			fmt.Println("The QR carries a one-time claim secret; typing the session ID alone will not pair.")
+			log.Fatalf("valetd: %v", err)
 		}
 		n := node.New(node.Config{
 			FS:    d.MemFS(),
@@ -339,74 +238,7 @@ func serve(args []string) {
 		// The node owns the grace timer; surface it on the local control API so
 		// `valetfs status` can report the countdown without a paired app.
 		d.SetGraceReporter(n.GraceState)
-
-		// attach wires a raw ws conn through E2EE into the node, and installs a
-		// reconnect-or-self-lock handler for when the control-plane link drops.
-		var attach func(raw *ws.Conn)
-		reconnect := func() {
-			// The control plane dropped. Try to re-join the SAME session. If the
-			// session is gone (e.g. the vault "forgot" it -> DO deleted), every
-			// attempt fails; after the window we self-lock: losing the control
-			// plane must not leave secrets mounted (deny-by-default).
-			deadline := time.Now().Add(30 * time.Second)
-			backoff := time.Second
-			for time.Now().Before(deadline) {
-				time.Sleep(backoff)
-				raw, err := ws.ReconnectDaemon(signaling, sid, daemonToken)
-				if err == nil {
-					log.Println("valetd: reconnected to control plane")
-					attach(raw)
-					return
-				}
-				if backoff < 8*time.Second {
-					backoff *= 2
-				}
-			}
-			log.Println("valetd: control plane lost (session gone); self-locking (unmount + wipe)")
-			_ = d.Unmount()
-			d.MemFS().Wipe()
-			_ = d.WipeHistory()
-		}
-		attach = func(raw *ws.Conn) {
-			auth := joinAuthorized
-			if auth == nil {
-				auth = authorized.Keys()
-			}
-			dc, err := session.NewDaemon(session.Config{
-				Inner:      raw,
-				SessionID:  sid,
-				Static:     staticKey,
-				Authorised: auth,
-				OnPin: func(pub []byte) error {
-					// Trust on first use, and only when nothing was
-					// authorised: record it so a restart is not another
-					// first contact.
-					if err := authorized.Add(pub, session.DefaultLabel(time.Now())); err != nil {
-						log.Printf("valetd: could not record the vault identity: %v", err)
-						return err
-					}
-					log.Printf("valetd: pinned vault identity %s (edit %s to change)",
-						session.PubB64(pub), cfg.AuthorizedVaultsFile)
-					return nil
-				},
-				OnLegacyPeer: func() {
-					log.Println("valetd: a peer opened a v1 session and was ignored: v1 is no longer served " +
-						"(update the app or CLI)")
-				},
-			})
-			if err != nil {
-				log.Fatalf("valetd: session: %v", err)
-			}
-			n.Attach(dc)
-			dc.OnClose(func() {
-				log.Println("valetd: ws connection closed; attempting reconnect")
-				go reconnect()
-			})
-			if err := dc.Start(context.Background()); err != nil {
-				log.Printf("valetd: session start: %v", err)
-			}
-		}
-		attach(rawConn)
+		link.Attach(n)
 		if cfg.JoinKey != "" {
 			// Reverse flow: no vault has connected yet. Arm the grace timer so an
 			// unclaimed daemon auto-locks; a vault coming online cancels it.
