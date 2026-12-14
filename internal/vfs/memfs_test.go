@@ -1,6 +1,7 @@
 package vfs
 
 import (
+	"fmt"
 	"testing"
 )
 
@@ -120,5 +121,60 @@ func TestRejectedOverwriteLeavesTheExistingFileIntact(t *testing.T) {
 	}
 	if after := m.Version(); after != before {
 		t.Errorf("a rejected write advanced the version: %d -> %d", before, after)
+	}
+}
+
+func TestWriteAllIsAllOrNothingToReaders(t *testing.T) {
+	m := New(0)
+	var files []File
+	for i := 0; i < 200; i++ {
+		files = append(files, File{Path: fmt.Sprintf("/keys/k%03d", i), Data: []byte("v")})
+	}
+	done := make(chan struct{})
+	bad := make(chan int, 1)
+	go func() {
+		defer close(done)
+		for {
+			n := len(m.Manifest())
+			if n != 0 && n != len(files) {
+				select {
+				case bad <- n:
+				default:
+				}
+				return
+			}
+			if n == len(files) {
+				return
+			}
+		}
+	}()
+	if err := m.WriteAll(files, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	select {
+	case n := <-bad:
+		t.Fatalf("a reader saw %d of %d files mid-batch", n, len(files))
+	default:
+	}
+	if got, _ := m.Read("/keys/k199"); string(got) != "v" {
+		t.Fatalf("last file not written: %q", got)
+	}
+}
+
+func TestWriteAllQuotaLeavesVaultUntouched(t *testing.T) {
+	m := New(10)
+	if err := m.Write("/a", []byte("1234"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := m.WriteAll([]File{{Path: "/a", Data: []byte("12")}, {Path: "/b/c", Data: []byte("123456789")}}, 0o600)
+	if err != ErrQuota {
+		t.Fatalf("want ErrQuota, got %v", err)
+	}
+	if got, _ := m.Read("/a"); string(got) != "1234" {
+		t.Fatalf("/a changed on a refused batch: %q", got)
+	}
+	if _, err := m.Stat("/b/c"); err == nil {
+		t.Fatal("/b/c exists after a refused batch")
 	}
 }

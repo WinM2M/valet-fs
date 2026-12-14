@@ -103,6 +103,28 @@ valetfs serve --join <KEY> \
 wipes five minutes after the phone disconnects and surprises everyone once. The
 key is itself a secret — do not echo it, log it, or commit it.
 
+### If a daemon does not fit: `valetfs run`
+
+Where nothing may stay running (one command per container, a CI step, a
+sandbox), use the one-shot form instead of a background daemon and an `exec`
+afterwards:
+
+```sh
+valetfs run --join <KEY> --wait-for fs:/keys/aws.env \
+  fs:/keys/aws.env -- aws s3 ls s3://bucket
+```
+
+It joins, waits for the named paths to be pushed, runs the command with them
+injected, wipes, and exits with the command's code. Without a command it prints
+which paths arrived and their sizes and exits 0. `--timeout` (default `2m`)
+bounds the wait; exit `3` means nothing arrived in time.
+
+This is the mode with the better consent story — the user pushes for this one
+invocation rather than granting seven days — and the one to prefer when the
+harness gives you a single command. Do not wrap it in `&` and then poll
+`valetfs ls`: that reintroduces the daemon shape, with no `runtime.json` for the
+CLI to find.
+
 ## Do not
 
 - Print a secret's value into the conversation, a log, or a commit message.

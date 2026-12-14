@@ -17,3 +17,21 @@
 #              pion/webrtc v4 or drop the WebRTC transport outright. Removing it
 #              also retires TURN/Metered and the legacy signaling endpoints.
 GO-2026-4479
+
+# GO-2026-7040, GO-2026-7056, GO-2026-7057, GO-2026-7066, GO-2026-7068,
+# GO-2026-7069 — pion/dtls (v2): handshake signature-scheme confusion, an
+# unbounded handshake cache, oversized peer RSA keys, repeated client-cert
+# verification, and two client-authentication bypasses.
+#   Found in : github.com/pion/dtls/v2@v2.2.12 (and pion/dtls for 7066)
+#   Fixed in : N/A in the v2 line, same as GO-2026-4479 above.
+#   Exposure : the same legacy WebRTC transport, and only that. The default ws
+#              transport and `valetfs run` never open a DTLS connection.
+#   Decision : accepted on 2026-12-14 for the v0.6.0 release, under the same
+#              tracking as GO-2026-4479 (bump to pion/webrtc v4 or drop the
+#              WebRTC transport).
+GO-2026-7040
+GO-2026-7056
+GO-2026-7057
+GO-2026-7066
+GO-2026-7068
+GO-2026-7069

@@ -49,6 +49,52 @@ type Config struct {
 	// from "serving over WebDAV because the host has no FUSE" (mounted=true,
 	// backend=webdav). Optional for backward compatibility.
 	Serving func() ServeInfo
+	// Mode is how this daemon was started: ModeServe (the long-lived daemon) or
+	// ModeRun (`valetfs run`, which waits for one push, runs one command and
+	// exits). Empty means ModeServe, so existing callers need not change.
+	//
+	// It is reported in STATUS because the app cannot otherwise tell the two
+	// apart: a run daemon has no frontend, so it looks like a serve daemon on a
+	// host with neither FUSE nor WebDAV (mounted=true, backend=none), and the app
+	// would show "unsupported host" for a process that is working as intended.
+	Mode string
+	// RunInfo, in ModeRun, reports where the one-shot run is (waiting for the
+	// push or running its command), when the wait gives up, and what it is
+	// waiting for, so the app can show a countdown instead of a grace card. It is
+	// a callback rather than a value because the phase changes after the node is
+	// built. Ignored in ModeServe.
+	RunInfo func() *RunInfo
+}
+
+// Daemon modes reported in STATUS "mode".
+const (
+	ModeServe = "serve"
+	ModeRun   = "run"
+)
+
+// One-shot run phases reported in STATUS "run.phase".
+const (
+	// RunPhaseWaiting: blocked until the push the run is waiting for arrives.
+	RunPhaseWaiting = "waiting"
+	// RunPhaseRunning: the wait is over and the command has been started. There
+	// is no "done": the process exits when the command does, and the app learns
+	// that from the daemon going offline.
+	RunPhaseRunning = "running"
+)
+
+// RunInfo is the one-shot run state STATUS reports under "run".
+type RunInfo struct {
+	Phase string // RunPhaseWaiting | RunPhaseRunning
+	// Deadline is when the wait gives up and the process wipes and exits.
+	// It stays meaningful only while Phase is waiting; once the command runs,
+	// the command's own lifetime takes over.
+	Deadline time.Time
+	// WaitingFor are vault paths in manifest form ("/keys/aws.env", no "fs:"
+	// prefix), so the app can match them against its own list without parsing
+	// CLI syntax. Empty means "the first push of anything".
+	WaitingFor []string
+	// WaitAny is true when any one of WaitingFor ends the wait, rather than all.
+	WaitAny bool
 }
 
 // ServeInfo describes which frontend is actually serving the VFS, for STATUS.
@@ -109,7 +155,11 @@ func (n *MemoryNode) onData(b []byte) {
 	// from the peer, below.
 	var sys sysFrame
 	if json.Unmarshal(b, &sys) == nil && sys.Sys != "" {
-		if sys.Role == "vault" && sys.Sys == "peer_offline" {
+		// Not in run mode: a one-shot run's lifetime is its own timeout, and the
+		// command it starts must not have its secrets wiped out from under it by
+		// a second clock. Arming here would also make STATUS report a grace
+		// countdown (days, by default) for a process that ends in minutes.
+		if sys.Role == "vault" && sys.Sys == "peer_offline" && !n.isRun() {
 			n.startGrace()
 		}
 		return
@@ -132,6 +182,9 @@ func (n *MemoryNode) onData(b []byte) {
 		}
 	}
 }
+
+// isRun reports whether this node belongs to a one-shot `valetfs run`.
+func (n *MemoryNode) isRun() bool { return n.cfg.Mode == ModeRun }
 
 // --- grace timer (authoritative) ---
 
@@ -315,6 +368,15 @@ func (n *MemoryNode) register() {
 		if graceArmed {
 			res["grace_remaining_seconds"] = int64(graceLeft / time.Second)
 		}
+		// Always present on daemons that know about modes, so the app can treat
+		// its absence as "older daemon" rather than guess from backend.
+		res["mode"] = ModeServe
+		if n.isRun() {
+			res["mode"] = ModeRun
+			if run := n.runStatus(); run != nil {
+				res["run"] = run
+			}
+		}
 		if n.cfg.Serving != nil {
 			s := n.cfg.Serving()
 			res["backend"] = s.Backend
@@ -420,13 +482,14 @@ func (n *MemoryNode) register() {
 		if n.cfg.Remount != nil {
 			n.cfg.Remount()
 		}
+		// All at once: a one-shot run waiting on the vault must not see the
+		// first file of a bundle and start its command before the rest land.
+		batch := make([]vfs.File, 0, len(files))
 		for _, f := range files {
-			if dir := path.Dir(f.Path); dir != "" && dir != "/" {
-				_ = fs.MkdirAll(dir, 0o755)
-			}
-			if err := fs.Write(f.Path, f.Data, 0o600); err != nil {
-				return nil, fmt.Errorf("bundle: %s: %w", f.Path, err)
-			}
+			batch = append(batch, vfs.File{Path: f.Path, Data: f.Data})
+		}
+		if err := fs.WriteAll(batch, 0o600); err != nil {
+			return nil, fmt.Errorf("bundle: %w", err)
 		}
 		return map[string]any{"received": seq, "written": len(files)}, nil
 	})
@@ -463,4 +526,28 @@ func toFloat(v any) (float64, bool) {
 		return float64(x), true
 	}
 	return 0, false
+}
+
+// runStatus renders RunInfo for STATUS. A run node without a RunInfo callback
+// (or one that returns nil) still reports mode "run", just without the detail.
+func (n *MemoryNode) runStatus() map[string]any {
+	if n.cfg.RunInfo == nil {
+		return nil
+	}
+	ri := n.cfg.RunInfo()
+	if ri == nil {
+		return nil
+	}
+	// Never null: the app reads an empty list as "first push of anything".
+	waiting := append([]string{}, ri.WaitingFor...)
+	var deadline int64
+	if !ri.Deadline.IsZero() {
+		deadline = ri.Deadline.UnixMilli()
+	}
+	return map[string]any{
+		"phase":       ri.Phase,
+		"deadline_ms": deadline,
+		"waiting_for": waiting,
+		"wait_any":    ri.WaitAny,
+	}
 }

@@ -3,7 +3,6 @@
 package vfs
 
 import (
-	"fmt"
 	"log"
 	"os"
 	"os/exec"
@@ -15,52 +14,6 @@ import (
 type fuseAvailability struct {
 	OK     bool
 	Reason string
-}
-
-// checkFUSE inspects the environment for the prerequisites of a kernel FUSE
-// mount: the /dev/fuse character device must exist and be readable+writable
-// by the current process. fusermount must also be on PATH (cgofuse shells
-// out to it for unmount). It does NOT try to load the kernel module here.
-func checkFUSE() fuseAvailability {
-	fi, err := os.Stat("/dev/fuse")
-	if err != nil {
-		return fuseAvailability{Reason: fmt.Sprintf("/dev/fuse not present (%v)", err)}
-	}
-	if fi.Mode()&os.ModeCharDevice == 0 {
-		return fuseAvailability{Reason: "/dev/fuse exists but is not a character device"}
-	}
-	f, err := os.OpenFile("/dev/fuse", os.O_RDWR, 0)
-	if err != nil {
-		return fuseAvailability{Reason: fmt.Sprintf("/dev/fuse not openable: %v", err)}
-	}
-	_ = f.Close()
-	if _, err := exec.LookPath("fusermount"); err != nil {
-		if _, err2 := exec.LookPath("fusermount3"); err2 != nil {
-			return fuseAvailability{Reason: "neither fusermount nor fusermount3 found on PATH"}
-		}
-	}
-	return fuseAvailability{OK: true}
-}
-
-// tryEnableFUSE attempts to make FUSE usable without any user interaction.
-// It tries `modprobe fuse` first directly (works if we are root, which the
-// daemon often is when launched as a system service) and then `sudo -n` as a
-// passwordless fallback. Any failure is silent; the caller will fall back to
-// the WebDAV mounter.
-func tryEnableFUSE() {
-	cmds := [][]string{
-		{"modprobe", "fuse"},
-		{"sudo", "-n", "modprobe", "fuse"},
-	}
-	for _, c := range cmds {
-		if _, err := exec.LookPath(c[0]); err != nil {
-			continue
-		}
-		cmd := exec.Command(c[0], c[1:]...)
-		if err := cmd.Run(); err == nil {
-			return
-		}
-	}
 }
 
 // NewMounter picks the best available frontend for the current host. It

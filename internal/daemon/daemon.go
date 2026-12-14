@@ -67,13 +67,35 @@ func New(cfg *config.Config) (*Daemon, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open sync repo: %w", err)
 	}
+	var mounter vfs.Mounter
+	if cfg.NoServe {
+		// Nothing outside this process reads the vault: no FUSE mount, no
+		// WebDAV server. See vfs.NopMounter for why that is the right default
+		// for a one-shot run rather than an optimisation. Choosing it here, not
+		// after NewMounter has run, is what keeps the "falling back to loopback
+		// WebDAV" line — and the socket behind it — out of the one-shot path.
+		mounter = vfs.NopMounter()
+	} else {
+		mounter = vfs.NewMounter(memfs, cfg.ControlToken, cfg.WebdavAllowRemote)
+	}
 	return &Daemon{
 		cfg:     cfg,
 		fs:      memfs,
-		mounter: vfs.NewMounter(memfs, cfg.ControlToken, cfg.WebdavAllowRemote),
+		mounter: mounter,
 		webdav:  vfs.NewWebdavMounter(memfs, cfg.WebdavAddr, cfg.ControlToken, cfg.WebdavAllowRemote),
 		repo:    repo,
 	}, nil
+}
+
+// ControlAddr is the bound address of the local control API ("127.0.0.1:port").
+//
+// The one-shot mode uses it to run `exec` against this same process: it cannot
+// go through runtime.json, because a short-lived daemon must not publish its
+// address and token into a file another daemon is using.
+func (d *Daemon) ControlAddr() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.devAddr
 }
 
 // Mounted reports whether the VFS is currently mounted/serving.
@@ -121,6 +143,14 @@ func (d *Daemon) WebdavAddr() string { return d.webdav.Addr() }
 func (d *Daemon) Mount() error {
 	d.mu.Lock()
 	if d.mounted {
+		d.mu.Unlock()
+		return nil
+	}
+	if d.cfg.NoServe {
+		// "Mounted" still means "the vault is being served to this process":
+		// STATUS reports it, and the app's re-push path relies on it. There is
+		// simply no frontend behind it.
+		d.mounted = true
 		d.mu.Unlock()
 		return nil
 	}
@@ -179,6 +209,12 @@ func (d *Daemon) Unmount() error {
 	d.webdavOn = false
 	d.fuseErr = ""
 	d.mu.Unlock()
+	if d.cfg.NoServe {
+		// Nothing was mounted; there is nothing to take down, and saying
+		// "unmounting <path>" about a path nobody mounted is noise in the one
+		// mode whose whole output is a few lines.
+		return nil
+	}
 	log.Printf("valetfs: unmounting %s", d.cfg.MountPoint)
 	if err := d.mounter.Unmount(); err != nil {
 		return err
@@ -246,8 +282,14 @@ func (d *Daemon) StartDevAPI() error {
 		// logged: daemon output is routinely redirected to a file, captured by a
 		// supervisor, or scraped into an AI agent's transcript. runtime.json
 		// (0600) is the one place it belongs.
-		log.Printf("valetfs: control API on http://%s (token in %s)",
-			d.devAddr, filepath.Join(d.cfg.RuntimeDir, "runtime.json"))
+		if d.cfg.RecordRuntimeState {
+			log.Printf("valetfs: control API on http://%s (token in %s)",
+				d.devAddr, filepath.Join(d.cfg.RuntimeDir, "runtime.json"))
+		} else {
+			// The one-shot mode writes no runtime.json, so pointing at one would
+			// send somebody looking for a token file that does not exist.
+			log.Printf("valetfs: control API on http://%s (in-process only; no runtime.json)", d.devAddr)
+		}
 		if err := d.devSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			log.Printf("valetfs: dev API server error: %v", err)
 		}

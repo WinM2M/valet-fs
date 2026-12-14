@@ -172,6 +172,42 @@ Notes for agents:
   needed. If the daemon prints `Joined session: <id>`, you are connected and can
   wait for the app to push.
 
+### When one command is all you get: `valetfs run`
+
+`serve` is a daemon: it runs until a signal arrives. On a machine that runs one
+command at a time — a build agent, a CI step, a sandbox — that shape does not fit,
+so there is a one-shot mode that ends by itself:
+
+```sh
+valetfs run --join <CONNECTION_KEY> \
+  --wait-for fs:/keys/aws.env \
+  fs:/keys/aws.env -- aws s3 ls s3://bucket
+```
+
+In order: join the session, **wait** until the paths it was told to expect have
+arrived from the phone, run the command with them injected (exactly like `exec`),
+wipe, and exit with the command's exit code.
+
+* `--wait-for` repeats; every listed path must arrive before the command starts.
+  Without it, the first push of any file ends the wait.
+* `--wait-any` proceeds as soon as one of the listed paths arrives.
+* `--timeout 2m` (default) bounds the wait. Accepts `120s`, `2m` or bare seconds.
+* No command: `valetfs run --join <KEY> --wait-for fs:/keys/aws.env` prints the
+  paths that arrived and their sizes (never their values) and exits 0.
+* Exit codes: `0` done, `<child code>` the child's own, `3` the wait timed out,
+  `130` interrupted, `2` a bad command line, `1` anything else.
+
+What it deliberately does **not** do: no FUSE mount, no WebDAV server (the child
+process is the only reader), no `runtime.json` (a two-minute process must not
+overwrite the address and token a long-lived daemon published), and no grace
+timer (the timeout is the lifetime). The wipe is the same `Shutdown` a signal
+triggers: unmount, zero the heap, clear the change history — on success, on child
+failure, on timeout and on Ctrl-C.
+
+The trade-off is unchanged from `serve`: a **person still has to push** while the
+command waits. `run` makes that consent per-invocation rather than a standing
+seven-day grant, and it never leaves a daemon behind.
+
 ## Layout
 
 ```

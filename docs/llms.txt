@@ -46,6 +46,7 @@ plaintext outside the vault.
 ## Commands
 
     valetfs serve --join <KEY>                 join a session provisioned by the app
+    valetfs run --join <KEY> ... -- <cmd>      join, wait for the push, run once, wipe, exit
     valetfs exec <vault-path>... -- <cmd>      run a command with secrets in its environment
     valetfs status                             daemon state, bytes used, grace countdown
     valetfs ls [-la] fs:/keys                  list vault contents
@@ -118,6 +119,28 @@ A long base64url string with no explanation is a connection key; the user tapped
 five minutes after the phone disconnects. The connection key is itself a bearer
 secret: do not echo, log or commit it.
 
+## One-shot: `valetfs run`
+
+Where nothing may stay running — one command per container, a CI step, a
+sandbox — use the mode that ends by itself:
+
+    valetfs run --join <KEY> --wait-for fs:/keys/aws.env \
+      fs:/keys/aws.env -- aws s3 ls s3://bucket
+
+It joins, waits for the named paths to be pushed, runs the command with them
+injected, wipes, and exits with the command's exit code.
+
+- `--wait-for` repeats; every listed path must arrive before the command starts.
+  Without it, the first push of any file ends the wait. `--wait-any` takes the
+  first one that arrives.
+- `--timeout` (default `2m`, accepts `90s` or plain seconds) bounds the wait.
+- No command: it prints the paths that arrived and their sizes — never values —
+  and exits 0.
+- Exit `3` means nothing arrived in time (`0` done, `2` bad command line, `130`
+  interrupted). Extract `$?` before anything else if you need to branch on it.
+- It writes no `runtime.json`, so `valetfs ls`/`status`/`exec` will not find it;
+  do not background it and poll with the CLI. Use `serve` for that.
+
 ## Operational notes
 
 - The vault is volatile on this machine. Daemon restart, a remote lock, or grace
@@ -139,4 +162,5 @@ secret: do not echo, log or commit it.
 
 - Full agent guidance: https://github.com/winm2m/valet-fs/blob/main/AGENTS.md
 - README: https://github.com/winm2m/valet-fs/blob/main/README.md
-- In the tool: `valetfs --help`, `valetfs exec --help`, `valetfs setup-claude --help`
+- In the tool: `valetfs --help`, `valetfs exec --help`, `valetfs run --help`,
+  `valetfs setup-claude --help`

@@ -76,6 +76,7 @@ func randomHex() string {
 //
 //	POST /sessions            {role:"daemon",init:true} -> {session_id,daemon_token}
 //	POST /sessions/<id>/claim                            -> {controller_token}
+//	POST /sessions/<id>/pub   daemon publishes its public keys (setpub)
 //	GET  /ws?sid=&role=&token=                           -> websocket upgrade
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
@@ -83,6 +84,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleCreate(w, r)
 	case strings.HasPrefix(r.URL.Path, "/ws/sessions/") && strings.HasSuffix(r.URL.Path, "/claim") && r.Method == http.MethodPost:
 		s.handleClaim(w, r)
+	case strings.HasPrefix(r.URL.Path, "/ws/sessions/") && strings.HasSuffix(r.URL.Path, "/pub") && r.Method == http.MethodPost:
+		s.handleSetPub(w, r)
 	case r.URL.Path == "/ws/connect":
 		websocket.Handler(s.handleWS).ServeHTTP(w, r)
 	default:
@@ -161,6 +164,54 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 		"controller_token": tok, "daemon_pub": pub, "daemon_pub_v2": pubV2,
 		"versions": versions, "first_claim": first,
 	})
+}
+
+// handleSetPub is the reverse flow's publish step: a daemon that joined a
+// session the app created announces its public keys there. The Cloudflare hub
+// calls this "setpub" and applies first-writer-wins to both keys, so a party who
+// later obtains the daemon token cannot swap the identity a client is about to
+// authenticate against. This implementation has to agree, or the weaker hub
+// becomes the way to mount that substitution.
+func (s *Server) handleSetPub(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/ws/sessions/"), "/pub")
+	var body struct {
+		Pub      string `json:"pub"`
+		PubV2    string `json:"pub_v2"`
+		Versions []int  `json:"versions"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+
+	s.mu.Lock()
+	sess := s.sessions[id]
+	s.mu.Unlock()
+	if sess == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no such session"})
+		return
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.daemonTok == "" || r.Header.Get("X-Valet-Role-Token") != sess.daemonTok {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		return
+	}
+	if body.PubV2 != "" {
+		if sess.daemonPubV2 != "" && sess.daemonPubV2 != body.PubV2 {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "daemon_pub_v2 already set"})
+			return
+		}
+		sess.daemonPubV2 = body.PubV2
+	}
+	if body.Pub != "" {
+		if sess.daemonPub != "" && sess.daemonPub != body.Pub {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "daemon_pub already set"})
+			return
+		}
+		sess.daemonPub = body.Pub
+	}
+	if len(body.Versions) > 0 {
+		sess.versions = body.Versions
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleWS(ws *websocket.Conn) {
