@@ -29,6 +29,11 @@ export interface Env {
   // Metered itself rather than computed via shared-secret HMAC.
   METERED_APP?: string;
   METERED_API_KEY?: string;
+  // APNs token auth for the silent wake push (see apns section below). All three
+  // are wrangler secrets; with any of them missing the wake is simply off.
+  APNS_KEY_P8?: string;
+  APNS_KEY_ID?: string;
+  APNS_TEAM_ID?: string;
 }
 
 const TTL_SECONDS = 300; // 5 minutes
@@ -257,6 +262,7 @@ export default {
         const stub = env.SESSION_HUB.get(env.SESSION_HUB.idFromName(sid));
         const fwd = new URL("https://do/");
         fwd.searchParams.set("do", "connect");
+        fwd.searchParams.set("sid", sid);
         fwd.searchParams.set("role", url.searchParams.get("role") || "");
         fwd.searchParams.set("token", url.searchParams.get("token") || "");
         return stub.fetch(new Request(fwd.toString(), req));
@@ -278,6 +284,28 @@ export default {
         const fwd = new URL("https://do/");
         fwd.searchParams.set("do", "setpub");
         return stub.fetch(new Request(fwd.toString(), req));
+      }
+      // POST   /ws/sessions/:id/push-token  {platform:"ios",token,topic} -> 204
+      // DELETE /ws/sessions/:id/push-token  {token}                      -> 204
+      // Header X-Valet-Role-Token: vault (controller) token. The app registers
+      // its APNs device token so the hub can wake it with a silent push when a
+      // daemon joins this session. 403 wrong token, 404 no session.
+      if ((req.method === "POST" || req.method === "DELETE") && parts.length === 4 &&
+          parts[1] === "sessions" && parts[3] === "push-token") {
+        const sid = parts[2];
+        await audit(req, `ws.sessions.pushtoken.${req.method.toLowerCase()}`, sid);
+        const stub = env.SESSION_HUB.get(env.SESSION_HUB.idFromName(sid));
+        const fwd = new URL("https://do/");
+        fwd.searchParams.set("do", "pushtoken");
+        fwd.searchParams.set("sid", sid);
+        return stub.fetch(new Request(fwd.toString(), {
+          method: req.method,
+          headers: {
+            "X-Valet-Role-Token": req.headers.get("X-Valet-Role-Token") || "",
+            "content-type": "application/json",
+          },
+          body: await req.text(),
+        }));
       }
       // DELETE /ws/sessions/:id  -> tear down the session (frees DO storage +
       // closes any open sockets). Used by the app's "Forget daemon".
@@ -534,11 +562,162 @@ export function isSystemFrame(message: string | ArrayBuffer): boolean {
   }
 }
 
+// --- APNs silent wake -------------------------------------------------------
+//
+// The iOS app cannot keep a socket open in the background, so a daemon that
+// joins a session (`valetfs run`) would wait for a person to open the app. When
+// a daemon connects, the hub sends a background push to the phone(s) the vault
+// registered for this session; iOS gives the app a short window to connect.
+//
+// What the hub stores per session is only the device token and the app's
+// bundle id (topic) — no vault content. The payload carries the session id and
+// an event name, nothing else. A background push is a hint, not a command:
+// iOS may delay or drop it, and the app decides what to do when it wakes.
+
+export const APNS_HOST = "https://api.push.apple.com";
+export const PUSH_TOKEN_CAP = 4;
+export const WAKE_MIN_INTERVAL_MS = 15 * 1000;
+const APNS_JWT_TTL_MS = 50 * 60 * 1000; // Apple rejects tokens older than 60 min
+
+export type PushToken = { platform: "ios"; token: string; topic: string; at: number };
+
+const HEX_TOKEN = /^[0-9a-f]{64,200}$/;
+const TOPIC = /^[A-Za-z0-9][A-Za-z0-9.\-]{0,154}$/;
+
+/** First few characters only: enough to tell tokens apart in a log. */
+function tokenPrefix(t: string): string {
+  return t.slice(0, 8);
+}
+
+function apnsConfigured(env: Env | undefined): env is Env & {
+  APNS_KEY_P8: string; APNS_KEY_ID: string; APNS_TEAM_ID: string;
+} {
+  return !!(env && env.APNS_KEY_P8 && env.APNS_KEY_ID && env.APNS_TEAM_ID);
+}
+
+function b64url(bytes: Uint8Array): string {
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function pemToDer(pem: string): Uint8Array {
+  const body = pem.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "");
+  const bin = atob(body);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+let jwtCache: { cacheKey: string; jwt: string; at: number } | null = null;
+
+/** Drop the cached provider token (tests, and after APNs says it expired). */
+export function resetApnsJwtCache(): void {
+  jwtCache = null;
+}
+
+/**
+ * ES256 provider token for APNs, signed with WebCrypto. WebCrypto's ECDSA
+ * signature is already the raw r||s form JWS wants. Cached ~50 minutes:
+ * Apple refuses tokens older than an hour and throttles ones refreshed more
+ * often than every 20 minutes.
+ */
+export async function apnsJwt(keyP8: string, keyId: string, teamId: string, now = Date.now()): Promise<string> {
+  const cacheKey = `${teamId}:${keyId}`;
+  if (jwtCache && jwtCache.cacheKey === cacheKey && now - jwtCache.at < APNS_JWT_TTL_MS) {
+    return jwtCache.jwt;
+  }
+  const key = await crypto.subtle.importKey(
+    "pkcs8", pemToDer(keyP8), { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"],
+  );
+  const enc = new TextEncoder();
+  const head = b64url(enc.encode(JSON.stringify({ alg: "ES256", kid: keyId })));
+  const claims = b64url(enc.encode(JSON.stringify({ iss: teamId, iat: Math.floor(now / 1000) })));
+  const sig = await crypto.subtle.sign(
+    { name: "ECDSA", hash: "SHA-256" }, key, enc.encode(`${head}.${claims}`),
+  );
+  const jwt = `${head}.${claims}.${b64url(new Uint8Array(sig))}`;
+  jwtCache = { cacheKey, jwt, at: now };
+  return jwt;
+}
+
+/** The exact payload of the wake push. The app is coded against this shape. */
+export function wakePayload(sid: string): string {
+  return JSON.stringify({ aps: { "content-available": 1 }, valetfs: { sid, t: "daemon_joined" } });
+}
+
+/**
+ * Send one background push. Returns true when the token should be dropped
+ * (410 Unregistered, or 400 BadDeviceToken). Never throws.
+ */
+async function sendWake(env: Env & { APNS_KEY_P8: string; APNS_KEY_ID: string; APNS_TEAM_ID: string },
+  sid: string, pt: PushToken): Promise<boolean> {
+  try {
+    const jwt = await apnsJwt(env.APNS_KEY_P8, env.APNS_KEY_ID, env.APNS_TEAM_ID);
+    const r = await fetch(`${APNS_HOST}/3/device/${pt.token}`, {
+      method: "POST",
+      headers: {
+        authorization: `bearer ${jwt}`,
+        "apns-push-type": "background",
+        "apns-priority": "5",
+        "apns-topic": pt.topic,
+        "content-type": "application/json",
+      },
+      body: wakePayload(sid),
+    });
+    if (r.status === 200) {
+      console.log(`apns wake sid=${sid} tok=${tokenPrefix(pt.token)} status=200`);
+      return false;
+    }
+    let reason = "";
+    try {
+      reason = ((await r.json()) as { reason?: string }).reason || "";
+    } catch {
+      // no body
+    }
+    console.log(`apns wake sid=${sid} tok=${tokenPrefix(pt.token)} status=${r.status} reason=${reason}`);
+    if (r.status === 403 && reason === "ExpiredProviderToken") resetApnsJwtCache();
+    return r.status === 410 || (r.status === 400 && reason === "BadDeviceToken");
+  } catch (e) {
+    console.log(`apns wake sid=${sid} tok=${tokenPrefix(pt.token)} error=${(e as Error)?.name || "error"}`);
+    return false;
+  }
+}
+
 export class SessionHub {
   state: DurableObjectState;
+  env: Env | undefined;
+  // The session id is the Durable Object's name, which the object itself cannot
+  // read back; it is remembered from the requests that carry it.
+  sid = "";
 
-  constructor(state: DurableObjectState) {
+  constructor(state: DurableObjectState, env?: Env) {
     this.state = state;
+    this.env = env;
+  }
+
+  /**
+   * Wake the phone(s) registered for this session with a silent push. At most
+   * once per WAKE_MIN_INTERVAL_MS per session; the timestamp lives in storage
+   * so a hibernated object still honours it. Off when APNs is not configured.
+   */
+  async wakeVault(now = Date.now()): Promise<void> {
+    if (!apnsConfigured(this.env)) return;
+    const tokens = (await this.state.storage.get<PushToken[]>("push_tokens")) || [];
+    if (!tokens.length) return;
+    const sid = this.sid || (await this.state.storage.get<string>("sid")) || "";
+    if (!sid) return;
+    const last = (await this.state.storage.get<number>("last_wake_at")) || 0;
+    if (now - last < WAKE_MIN_INTERVAL_MS) return;
+    await this.state.storage.put("last_wake_at", now);
+    const env = this.env;
+    const drop = await Promise.all(tokens.map((pt) => sendWake(env, sid, pt)));
+    if (drop.some(Boolean)) {
+      // Re-read: a registration may have landed while the pushes were in flight.
+      const current = (await this.state.storage.get<PushToken[]>("push_tokens")) || [];
+      const dead = new Set(tokens.filter((_, i) => drop[i]).map((pt) => pt.token));
+      await this.state.storage.put("push_tokens", current.filter((pt) => !dead.has(pt.token)));
+    }
   }
 
   async fetch(req: Request): Promise<Response> {
@@ -618,6 +797,43 @@ export class SessionHub {
         }
         await this.state.storage.put("daemon_pub", pub);
       }
+      return new Response(null, { status: 204 });
+    }
+
+    if (action === "pushtoken") {
+      if (!(await this.state.storage.get<string>("daemon_token"))) {
+        return new Response("no such session", { status: 404 });
+      }
+      const vTok = (await this.state.storage.get<string>("vault_token")) || "";
+      if (!tokenEqual(req.headers.get("X-Valet-Role-Token") || "", vTok)) {
+        return new Response("forbidden", { status: 403 });
+      }
+      const sid = url.searchParams.get("sid") || "";
+      if (sid) {
+        this.sid = sid;
+        await this.state.storage.put("sid", sid);
+      }
+      let b: { platform?: unknown; token?: unknown; topic?: unknown } = {};
+      try {
+        b = (await req.json()) as typeof b;
+      } catch {
+        // no body
+      }
+      const token = typeof b.token === "string" ? b.token.toLowerCase() : "";
+      if (!HEX_TOKEN.test(token)) return new Response("bad token", { status: 400 });
+      const list = (await this.state.storage.get<PushToken[]>("push_tokens")) || [];
+      const others = list.filter((pt) => pt.token !== token);
+      if (req.method === "DELETE") {
+        if (others.length !== list.length) await this.state.storage.put("push_tokens", others);
+        return new Response(null, { status: 204 });
+      }
+      const topic = typeof b.topic === "string" ? b.topic : "";
+      if (b.platform !== "ios") return new Response("unsupported platform", { status: 400 });
+      if (!TOPIC.test(topic)) return new Response("bad topic", { status: 400 });
+      // Re-registering moves a token to the newest slot; past the cap the
+      // oldest registration goes.
+      others.push({ platform: "ios", token, topic, at: Date.now() });
+      await this.state.storage.put("push_tokens", others.slice(-PUSH_TOKEN_CAP));
       return new Response(null, { status: 204 });
     }
 
@@ -745,6 +961,16 @@ export class SessionHub {
         } catch {
           // ignore broken peer
         }
+      }
+      if (role === "daemon") {
+        const sid = url.searchParams.get("sid") || "";
+        if (sid) this.sid = sid;
+        // Off the socket's path: the upgrade returns now, the push finishes
+        // in the background, and any failure stays in the log.
+        const p = (sid ? this.state.storage.put("sid", sid) : Promise.resolve())
+          .then(() => this.wakeVault())
+          .catch(() => {});
+        if (typeof this.state.waitUntil === "function") this.state.waitUntil(p);
       }
       return new Response(null, { status: 101, webSocket: client });
     }
