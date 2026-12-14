@@ -208,6 +208,11 @@ The trade-off is unchanged from `serve`: a **person still has to push** while th
 command waits. `run` makes that consent per-invocation rather than a standing
 seven-day grant, and it never leaves a daemon behind.
 
+To shorten that wait, the hub sends the phone a silent (background) push when a
+daemon joins a session, if the app registered a device token for it. iOS may
+then wake the app for a few seconds to connect; whether it pushes anything is
+still the app's decision, and iOS is free to delay or drop a background push.
+
 ## Layout
 
 ```
@@ -310,7 +315,9 @@ curl -X POST http://127.0.0.1:8080/sync
 
 The default transport is **`ws`** (WebSocket session hub / Cloudflare Durable
 Object) with end-to-end encryption: `serve` prints a pairing QR encoding
-`{v,sid,signaling,pub}`, and the hub/DO only ever relays ciphertext. Use
+`{v,sid,signaling,pub}`, and the hub/DO only ever relays ciphertext. Besides
+routing state, the only thing it keeps per session is the APNs device token and
+app bundle id the iOS app registers for wake-up pushes — no vault content. Use
 `--transport webrtc` (or `VALETFS_TRANSPORT=webrtc`) for the legacy P2P path.
 
 If `--signaling` is omitted, default signaling URL is:
@@ -338,6 +345,21 @@ wrangler deploy
 
 The daemon prints an ASCII QR code; scan it from the ValetFS mobile app to
 complete WebRTC pairing.
+
+### APNs wake-up push
+
+The hub wakes the iOS app with a background push when a daemon joins its
+session (`POST /ws/sessions/:id/push-token`, vault token required, registers the
+phone). It signs APNs provider tokens with these Worker secrets; with any of
+them missing the wake is off and nothing else changes:
+
+```sh
+cd signaling
+wrangler secret put APNS_KEY_P8    # contents of AuthKey_<KEYID>.p8 (an APNs-enabled key)
+wrangler secret put APNS_KEY_ID
+wrangler secret put APNS_TEAM_ID
+wrangler deploy
+```
 
 ## Two-device Vault Pairing (CLI to CLI)
 

@@ -304,4 +304,233 @@ await test("the hub answers a keepalive and relays nothing onward", async () => 
   assert.strictEqual(relayed.length, 0, "a keepalive must never reach the peer");
 });
 
+
+// --- APNs silent wake -----------------------------------------------------
+//
+// The hub keeps the app's device token per session and, when a daemon
+// connects, sends a background push so iOS wakes the app. These cover who may
+// register, how many tokens are kept, how often the phone is woken, and that a
+// token APNs has disowned is dropped. APNs itself is a mocked fetch.
+
+import { generateKeyPairSync, verify } from "node:crypto";
+import { resetApnsJwtCache, wakePayload, PUSH_TOKEN_CAP } from "./worker.ts";
+
+const APNS_KEYS = generateKeyPairSync("ec", { namedCurve: "P-256" });
+const P8 = APNS_KEYS.privateKey.export({ type: "pkcs8", format: "pem" });
+const APNS_ENV = { APNS_KEY_P8: P8, APNS_KEY_ID: "KEYID12345", APNS_TEAM_ID: "2XP68H263H" };
+const SID = "a".repeat(32);
+const devTok = (n) => n.toString(16).padStart(2, "0").repeat(32);
+
+/** A claimed session: returns {hub, st, vault}. */
+async function claimed(env = APNS_ENV) {
+  const st = fakeState();
+  const hub = new SessionHub(st, env);
+  await create(hub, "PUB", [1]);
+  const { controller_token } = await (await hub.fetch(claimReq())).json();
+  return { hub, st, vault: controller_token };
+}
+
+function pushReq(method, token, body) {
+  const headers = token === undefined ? {} : { "X-Valet-Role-Token": token };
+  return new Request(`https://do/?do=pushtoken&sid=${SID}`, {
+    method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+const reg = (hub, tok, devToken, topic = "com.winm2m.valetfs") =>
+  hub.fetch(pushReq("POST", tok, { platform: "ios", token: devToken, topic }));
+
+/** Replace global fetch with an APNs stand-in for the duration of fn. */
+async function withApns(respond, fn) {
+  const real = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (u, init) => {
+    calls.push({ url: String(u), init });
+    const [status, reason] = respond(String(u), calls.length);
+    return new Response(reason ? JSON.stringify({ reason }) : null, { status });
+  };
+  resetApnsJwtCache();
+  try {
+    await fn(calls);
+  } finally {
+    globalThis.fetch = real;
+  }
+}
+
+await test("push-token: wrong or missing vault token is 403, unknown session is 404", async () => {
+  const { hub, st } = await claimed();
+  assert.strictEqual((await reg(hub, undefined, devTok(1))).status, 403);
+  assert.strictEqual((await reg(hub, "0".repeat(48), devTok(1))).status, 403);
+  const daemonToken = st._map.get("daemon_token");
+  assert.strictEqual((await reg(hub, daemonToken, devTok(1))).status, 403, "the daemon token is not the vault's");
+  const empty = new SessionHub(fakeState(), APNS_ENV);
+  assert.strictEqual((await reg(empty, "x", devTok(1))).status, 404);
+  // Created but never claimed: there is no vault token to present yet.
+  const unclaimed = new SessionHub(fakeState(), APNS_ENV);
+  await create(unclaimed);
+  assert.strictEqual((await reg(unclaimed, "", devTok(1))).status, 403);
+});
+
+await test("push-token: register stores only token, topic and time", async () => {
+  const { hub, st, vault } = await claimed();
+  assert.strictEqual((await reg(hub, vault, devTok(1).toUpperCase())).status, 204);
+  const list = st._map.get("push_tokens");
+  assert.strictEqual(list.length, 1);
+  assert.deepStrictEqual(Object.keys(list[0]).sort(), ["at", "platform", "token", "topic"]);
+  assert.strictEqual(list[0].token, devTok(1), "tokens are normalised to lower-case hex");
+});
+
+await test("push-token: malformed requests are 400", async () => {
+  const { hub, vault } = await claimed();
+  assert.strictEqual((await reg(hub, vault, "not-hex")).status, 400);
+  assert.strictEqual((await reg(hub, vault, devTok(1), "bad topic!")).status, 400);
+  const android = await hub.fetch(pushReq("POST", vault, { platform: "android", token: devTok(1), topic: "x" }));
+  assert.strictEqual(android.status, 400);
+});
+
+await test("push-token: duplicates collapse and the cap drops the oldest", async () => {
+  const { hub, st, vault } = await claimed();
+  await reg(hub, vault, devTok(1));
+  await reg(hub, vault, devTok(1));
+  assert.strictEqual(st._map.get("push_tokens").length, 1);
+  for (let i = 2; i <= PUSH_TOKEN_CAP + 1; i++) await reg(hub, vault, devTok(i));
+  const toks = st._map.get("push_tokens").map((p) => p.token);
+  assert.strictEqual(toks.length, PUSH_TOKEN_CAP);
+  assert.ok(!toks.includes(devTok(1)), "the oldest registration must go");
+  // Re-registering refreshes a token so it is no longer the oldest.
+  await reg(hub, vault, devTok(2));
+  await reg(hub, vault, devTok(9));
+  const after = st._map.get("push_tokens").map((p) => p.token);
+  assert.ok(after.includes(devTok(2)) && !after.includes(devTok(3)));
+});
+
+await test("push-token: DELETE removes a token and needs the vault token", async () => {
+  const { hub, st, vault } = await claimed();
+  await reg(hub, vault, devTok(1));
+  await reg(hub, vault, devTok(2));
+  assert.strictEqual((await hub.fetch(pushReq("DELETE", "nope", { token: devTok(1) }))).status, 403);
+  assert.strictEqual((await hub.fetch(pushReq("DELETE", vault, { token: devTok(1) }))).status, 204);
+  assert.deepStrictEqual(st._map.get("push_tokens").map((p) => p.token), [devTok(2)]);
+  assert.strictEqual((await hub.fetch(pushReq("DELETE", vault, { token: devTok(7) }))).status, 204, "idempotent");
+});
+
+await test("wake: a daemon connecting sends the exact background push", async () => {
+  const { hub, st, vault } = await claimed();
+  await reg(hub, vault, devTok(1));
+  await withApns(() => [200], async (calls) => {
+    // Drive the real connect path. Node has no WebSocketPair and refuses a 101
+    // Response, so the upgrade itself fails here — after the wake is handed off.
+    const pending = [];
+    st.waitUntil = (p) => pending.push(p);
+    globalThis.WebSocketPair = class { constructor() { this[0] = {}; this[1] = { send() {} }; } };
+    const daemonToken = st._map.get("daemon_token");
+    await hub.fetch(new Request(`https://do/?do=connect&role=daemon&token=${daemonToken}&sid=${SID}`))
+      .catch(() => {});
+    delete globalThis.WebSocketPair;
+    assert.strictEqual(pending.length, 1, "the wake must be handed to waitUntil, not awaited");
+    await Promise.all(pending);
+
+    assert.strictEqual(calls.length, 1);
+    const { url: u, init } = calls[0];
+    assert.strictEqual(u, `https://api.push.apple.com/3/device/${devTok(1)}`);
+    assert.strictEqual(init.headers["apns-push-type"], "background");
+    assert.strictEqual(init.headers["apns-priority"], "5");
+    assert.strictEqual(init.headers["apns-topic"], "com.winm2m.valetfs");
+    assert.match(init.headers.authorization, /^bearer [\w-]+\.[\w-]+\.[\w-]+$/);
+    assert.strictEqual(init.body,
+      `{"aps":{"content-available":1},"valetfs":{"sid":"${SID}","t":"daemon_joined"}}`);
+    assert.strictEqual(init.body, wakePayload(SID));
+    const [h, c] = init.headers.authorization.slice(7).split(".")
+      .slice(0, 2).map((x) => JSON.parse(Buffer.from(x, "base64url").toString()));
+    assert.deepStrictEqual(h, { alg: "ES256", kid: "KEYID12345" });
+    assert.strictEqual(c.iss, "2XP68H263H");
+    const [hh, cc, sig] = init.headers.authorization.slice(7).split(".");
+    assert.ok(verify("sha256", Buffer.from(`${hh}.${cc}`),
+      { key: APNS_KEYS.publicKey, dsaEncoding: "ieee-p1363" }, Buffer.from(sig, "base64url")),
+      "the provider token must carry a valid ES256 signature");
+  });
+});
+
+await test("wake: a vault connecting does not push", async () => {
+  const { hub, st, vault } = await claimed();
+  await reg(hub, vault, devTok(1));
+  await withApns(() => [200], async (calls) => {
+    const pending = [];
+    st.waitUntil = (p) => pending.push(p);
+    await hub.fetch(new Request(`https://do/?do=connect&role=vault&token=${vault}&sid=${SID}`)).catch(() => {});
+    await Promise.all(pending);
+    assert.strictEqual(calls.length, 0);
+  });
+});
+
+await test("wake: at most one per session per 15 s", async () => {
+  const { hub, vault } = await claimed();
+  await reg(hub, vault, devTok(1));
+  hub.sid = SID;
+  await withApns(() => [200], async (calls) => {
+    const t0 = 1_000_000_000_000;
+    await hub.wakeVault(t0);
+    await hub.wakeVault(t0 + 1_000);
+    await hub.wakeVault(t0 + 14_999);
+    assert.strictEqual(calls.length, 1, "repeat joins inside the window must not push");
+    await hub.wakeVault(t0 + 15_000);
+    assert.strictEqual(calls.length, 2);
+  });
+});
+
+await test("wake: 410 and 400 BadDeviceToken drop the token, other errors keep it", async () => {
+  const { hub, st, vault } = await claimed();
+  for (let i = 1; i <= 4; i++) await reg(hub, vault, devTok(i));
+  hub.sid = SID;
+  const byTok = {
+    [devTok(1)]: [410, "Unregistered"],
+    [devTok(2)]: [400, "BadDeviceToken"],
+    [devTok(3)]: [400, "BadTopic"],
+    [devTok(4)]: [500, "InternalServerError"],
+  };
+  await withApns((u) => byTok[u.split("/").pop()], async (calls) => {
+    await hub.wakeVault();
+    assert.strictEqual(calls.length, 4, "every registered phone is woken");
+  });
+  assert.deepStrictEqual(st._map.get("push_tokens").map((p) => p.token), [devTok(3), devTok(4)]);
+});
+
+await test("wake: off without APNs secrets, and never throws on a network error", async () => {
+  const { hub, vault } = await claimed({ APNS_KEY_ID: "K", APNS_TEAM_ID: "T" }); // no key
+  await reg(hub, vault, devTok(1));
+  hub.sid = SID;
+  await withApns(() => [200], async (calls) => {
+    await hub.wakeVault();
+    assert.strictEqual(calls.length, 0, "no secrets, no push");
+  });
+  const live = await claimed();
+  await reg(live.hub, live.vault, devTok(1));
+  live.hub.sid = SID;
+  const real = globalThis.fetch;
+  globalThis.fetch = async () => { throw new TypeError("network down"); };
+  try {
+    await live.hub.wakeVault(); // must resolve
+  } finally {
+    globalThis.fetch = real;
+  }
+});
+
+await test("wake: the provider token is cached between pushes", async () => {
+  const { hub, vault } = await claimed();
+  await reg(hub, vault, devTok(1));
+  hub.sid = SID;
+  await withApns(() => [200], async (calls) => {
+    const t0 = 2_000_000_000_000;
+    await hub.wakeVault(t0);
+    await hub.wakeVault(t0 + 20_000);
+    assert.strictEqual(calls[0].init.headers.authorization, calls[1].init.headers.authorization);
+  });
+});
+
+await test("deleting the session also forgets its push tokens", async () => {
+  const { hub, st, vault } = await claimed();
+  await reg(hub, vault, devTok(1));
+  assert.strictEqual((await del(hub, vault)).status, 204);
+  assert.ok(!st._map.has("push_tokens"));
+});
+
 console.log(`\nSessionHub: ${passed}/${passed} 통과`);

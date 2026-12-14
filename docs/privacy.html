@@ -11,7 +11,7 @@
   <div class="hero">
     <h1>ValetFS Privacy Policy</h1>
     <p class="meta">Applies to the <strong>ValetFS</strong> iOS application published by Youngjune Kwon.<br>
-    Effective 23 August 2026 · Last updated 1 September 2026</p>
+    Effective 23 August 2026 · Last updated 14 December 2026</p>
   </div>
 
   <div class="card">
@@ -75,6 +75,12 @@
   infrastructure.</p>
   <p><strong>The relay holds no decryption key.</strong> It sees ciphertext, a random session
   identifier, and connection liveness — never your secrets, file names or contents.</p>
+  <p>The app also gives the relay this phone's Apple push-notification device
+  token, together with the app's bundle identifier, for each paired session. The relay uses it for
+  one thing: when a computer joins that session it asks Apple's push service to wake the app in the
+  background, with a message carrying only the session identifier. Apple therefore sees the device
+  token and that a wake-up was sent. The token is deleted with the session, and a token Apple
+  reports as no longer valid is deleted at once.</p>
 
   <h3>4.2 Connection metadata</h3>
   <p>To route a session the relay necessarily processes a randomly generated session identifier,
