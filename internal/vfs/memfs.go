@@ -231,6 +231,91 @@ func (m *MemFS) Write(p string, data []byte, mode fs.FileMode) error {
 	return nil
 }
 
+// File is one path and its contents, for WriteAll.
+type File struct {
+	Path string
+	Data []byte
+}
+
+// WriteAll writes every file, creating parent directories, as one change: a
+// reader holding the lock sees either none of them or all of them.
+//
+// A bundle push is many files that arrive together, and a one-shot run polls
+// the vault while they land. Written one Write at a time, the poll could see
+// the first file and start the command on a vault that was still filling. The
+// quota is checked for the whole set before anything changes, so a refused
+// batch leaves the vault exactly as it was.
+func (m *MemFS) WriteAll(files []File, mode fs.FileMode) error {
+	type target struct {
+		parts []string
+		data  []byte
+	}
+	ts := make([]target, 0, len(files))
+	for _, f := range files {
+		parts, err := normalize(f.Path)
+		if err != nil {
+			return err
+		}
+		if len(parts) == 0 {
+			return ErrIsDir
+		}
+		ts = append(ts, target{parts, f.Data})
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	// Quota and type checks first, against what is there now, so nothing is
+	// half-applied. Later files in the batch may overwrite earlier ones; the
+	// last size per path is what counts.
+	final := map[string]int64{}
+	for _, t := range ts {
+		final[strings.Join(t.parts, "/")] = int64(len(t.data))
+	}
+	used := m.used
+	for key, newSize := range final {
+		parts := strings.Split(key, "/")
+		if n, err := m.walk(parts); err == nil {
+			if n.IsDir {
+				return ErrIsDir
+			}
+			used -= int64(len(n.Data))
+		}
+		used += newSize
+	}
+	if m.quota > 0 && used > m.quota {
+		return ErrQuota
+	}
+
+	now := time.Now()
+	for _, t := range ts {
+		cur := m.root
+		for _, part := range t.parts[:len(t.parts)-1] {
+			child, ok := cur.Children[part]
+			if !ok {
+				child = &Node{Name: part, IsDir: true, Mode: 0o755 | fs.ModeDir, ModTime: now, Children: make(map[string]*Node)}
+				cur.Children[part] = child
+			} else if !child.IsDir {
+				return ErrNotDir
+			}
+			cur = child
+		}
+		name := t.parts[len(t.parts)-1]
+		var oldSize int64
+		if existing, ok := cur.Children[name]; ok {
+			oldSize = int64(len(existing.Data))
+			zeroBytes(existing.Data)
+		}
+		buf := make([]byte, len(t.data))
+		copy(buf, t.data)
+		cur.Children[name] = &Node{Name: name, Mode: mode &^ fs.ModeDir, ModTime: now, Data: buf}
+		cur.ModTime = now
+		m.used = m.used - oldSize + int64(len(t.data))
+	}
+	m.version++
+	return nil
+}
+
 // Read returns a copy of the file contents.
 func (m *MemFS) Read(p string) ([]byte, error) {
 	parts, err := normalize(p)

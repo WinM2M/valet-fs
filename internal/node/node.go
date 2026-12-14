@@ -482,13 +482,14 @@ func (n *MemoryNode) register() {
 		if n.cfg.Remount != nil {
 			n.cfg.Remount()
 		}
+		// All at once: a one-shot run waiting on the vault must not see the
+		// first file of a bundle and start its command before the rest land.
+		batch := make([]vfs.File, 0, len(files))
 		for _, f := range files {
-			if dir := path.Dir(f.Path); dir != "" && dir != "/" {
-				_ = fs.MkdirAll(dir, 0o755)
-			}
-			if err := fs.Write(f.Path, f.Data, 0o600); err != nil {
-				return nil, fmt.Errorf("bundle: %s: %w", f.Path, err)
-			}
+			batch = append(batch, vfs.File{Path: f.Path, Data: f.Data})
+		}
+		if err := fs.WriteAll(batch, 0o600); err != nil {
+			return nil, fmt.Errorf("bundle: %w", err)
 		}
 		return map[string]any{"received": seq, "written": len(files)}, nil
 	})
