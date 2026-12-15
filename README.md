@@ -213,6 +213,10 @@ must verify, and the `pushed_by` wire field are in
 [`docs/approve-link.md`](docs/approve-link.md); hub configuration is in
 [`signaling/README.md`](signaling/README.md).
 
+`run ... --print-approve-url` (with `--resume-key-file`) prints that same link on
+stdout and exits without joining, so an agent can show it before it starts the
+wait.
+
 An agent that runs this should show the URL to the user as a link right away,
 say which keys were requested (or "the whole vault" without `--wait-for`), never
 wait silently, and afterwards say whether the keys came by the user's tap or by

@@ -145,6 +145,9 @@ injected, wipes, and exits with the command's exit code.
   paths, or "the whole vault" without them), and never wait silently. When the
   keys arrive it prints `run: received a push (manual)` or `(auto-approve)`; tell
   the user which. The link carries no secret. Spec: docs/approve-link.md.
+- To show the link before the wait starts, run the same command with
+  `--print-approve-url` added (needs `--resume-key-file`): it prints only the
+  URL on stdout and exits without joining. Then start the real run.
 
 ## Operational notes
 

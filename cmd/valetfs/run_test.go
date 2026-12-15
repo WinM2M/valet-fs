@@ -685,3 +685,55 @@ func TestRunReportsHowThePushArrived(t *testing.T) {
 		}
 	}
 }
+
+// --print-approve-url works the link out before anything connects, and it is
+// the very link the run that follows prints once it has joined: same session,
+// same identity (from the key file it creates), same origin.
+func TestPrintApproveURLMatchesTheRun(t *testing.T) {
+	hubSrv := httptest.NewServer(hub.New())
+	defer hubSrv.Close()
+
+	sid, daemonToken, claim := provisionSession(t, hubSrv.URL)
+	vaultKey := newVaultKey(t)
+	key := connectionKey(t, sid, daemonToken, hubSrv.URL, session.PubB64(vaultKey.Public), claim)
+	keyFile := filepath.Join(t.TempDir(), "run.key")
+
+	spec, err := parseRunArgs([]string{"--join", key, "--resume-key-file", keyFile,
+		"--wait-for", "fs:/keys/a.env", "--print-approve-url", "--", "true"})
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if !spec.printURL {
+		t.Fatal("--print-approve-url was not recorded")
+	}
+	predicted, err := predictApproveURL(spec.cfg)
+	if err != nil {
+		t.Fatalf("predict: %v", err)
+	}
+	if !strings.Contains(predicted, "/go/"+sid+"?d=") {
+		t.Fatalf("predicted %q does not name session %s", predicted, sid)
+	}
+
+	cfg := testConfig(t, "--join", key, "--resume-key-file", keyFile)
+	d := startRunDaemon(t, cfg)
+	link, err := openWSDaemon(cfg, d, wsOptions{ephemeralV1: true})
+	if err != nil {
+		t.Fatalf("join: %v", err)
+	}
+	defer link.Close()
+	if got := approveURL(ws.HubPublicOrigin(link.Signaling), link.SID, link.static.Public); got != predicted {
+		t.Fatalf("run prints %q, --print-approve-url printed %q", got, predicted)
+	}
+}
+
+// Without a key file each run is a new identity, so no link can be known in
+// advance; that is an error, not a link that names a daemon that never comes.
+func TestPrintApproveURLNeedsKeyFileAndJoin(t *testing.T) {
+	if _, err := predictApproveURL(testConfig(t, "--join", "eyJ2IjoyfQ")); err == nil ||
+		!strings.Contains(err.Error(), "--resume-key-file") {
+		t.Fatalf("err = %v, want one naming --resume-key-file", err)
+	}
+	if _, err := predictApproveURL(testConfig(t)); err == nil || !strings.Contains(err.Error(), "--join") {
+		t.Fatalf("err = %v, want one naming --join", err)
+	}
+}
