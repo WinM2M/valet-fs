@@ -1189,6 +1189,16 @@ ${scheme ? `<script nonce="${nonce}">
 // app's in-app browser lands in the app without a second tap. The button stays
 // for browsers that refuse a navigation the user did not start.
 location.replace(${JSON.stringify(`${scheme}://go?u=${encodeURIComponent(link)}`).replace(/</g, "\\u003c")});
+// Once the app has taken over (the page goes hidden), try to close this tab so
+// coming back to the chat app does not land on it. In-app browsers may ignore
+// window.close(); then the page says it is done instead.
+document.addEventListener("visibilitychange", function () {
+  if (document.visibilityState === "hidden") {
+    try { window.close(); } catch (e) {}
+    var m = document.querySelector("main");
+    if (m) m.innerHTML = "<h1>Opened in ${htmlEscape(name)}</h1><p>You can close this page.</p>";
+  }
+});
 </script>` : `<script nonce="${nonce}">
 document.getElementById("copy").addEventListener("click", function () {
   var t = document.getElementById("link").textContent, b = this;
