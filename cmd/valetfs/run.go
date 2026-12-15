@@ -79,6 +79,9 @@ type runSpec struct {
 	bindings []execBinding
 	argv     []string
 	keepNL   bool
+	// printURL is --print-approve-url: print the approve link and exit without
+	// joining, waiting or running anything.
+	printURL bool
 }
 
 func run(args []string) {
@@ -92,6 +95,16 @@ func run(args []string) {
 		os.Exit(2)
 	}
 	cfg := spec.cfg
+
+	if spec.printURL {
+		u, err := predictApproveURL(cfg)
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "valetfs run: --print-approve-url: %v\n", err)
+			os.Exit(2)
+		}
+		fmt.Println(u)
+		return
+	}
 
 	// Before any secret can exist in this process. Wiping the heap on lock only
 	// covers secrets that are already meant to be gone.
@@ -291,6 +304,7 @@ func parseRunArgs(args []string) (*runSpec, error) {
 		asValues stringList
 		asFiles  stringList
 		keepNL   bool
+		printURL bool
 	)
 	fs.Var(&waitFor, "wait-for", "vault path that must appear before proceeding (repeatable; all must arrive)")
 	fs.BoolVar(&waitAny, "wait-any", false, "proceed as soon as any one --wait-for path appears")
@@ -299,6 +313,7 @@ func parseRunArgs(args []string) (*runSpec, error) {
 	fs.Var(&asValues, "as", "inject this vault path's body as NAME (NAME=fs:/path, or NAME then path)")
 	fs.Var(&asFiles, "as-file", "materialise this vault path and set NAME to the file (NAME=fs:/path)")
 	fs.BoolVar(&keepNL, "keep-newline", false, "keep a trailing newline on --as values")
+	fs.BoolVar(&printURL, "print-approve-url", false, "print the approve link this run will use, then exit without joining")
 
 	flagArgs, positional, err := collectFlagArgs(fs, head)
 	if err != nil {
@@ -341,11 +356,12 @@ func parseRunArgs(args []string) (*runSpec, error) {
 	execArgs = append(execArgs, positional...)
 
 	spec := &runSpec{
-		cfg:     cfg,
-		waitFor: waitFor,
-		waitAny: waitAny,
-		timeout: timeout,
-		keepNL:  keepNL,
+		cfg:      cfg,
+		waitFor:  waitFor,
+		waitAny:  waitAny,
+		timeout:  timeout,
+		keepNL:   keepNL,
+		printURL: printURL,
 	}
 	if len(tail) == 0 {
 		if len(execArgs) > 0 {
@@ -778,6 +794,45 @@ func pushedByLabel(by string) string {
 		return "auto-approve"
 	}
 	return "unknown"
+}
+
+// predictApproveURL is --print-approve-url: the link a run with the same
+// --join and --resume-key-file prints after it joins, worked out before
+// anything connects. Everything in it is already on this machine: the session
+// id is in the connection key, the fingerprint is that of the identity in the
+// key file, and the origin is what the hub publishes. So an agent can show the
+// person the link first and start the wait second, instead of reading it from a
+// process it has put in the background.
+//
+// Without --resume-key-file every run makes a new identity, so the link
+// printed now would name a daemon that never connects; that is refused rather
+// than printed. A key file that does not exist yet is created here, which is
+// exactly what the following run would have done.
+func predictApproveURL(cfg *config.Config) (string, error) {
+	if cfg.JoinKey == "" {
+		return "", errors.New("needs the --join key the run will use")
+	}
+	if cfg.ResumeKeyFile == "" {
+		return "", errors.New("needs --resume-key-file: without it each run has a new identity, so no link can be known in advance")
+	}
+	key, err := decodeJoinKey(cfg.JoinKey)
+	if err != nil {
+		return "", fmt.Errorf("invalid --join key: %w", err)
+	}
+	signaling := key.Signaling
+	if signaling == "" {
+		signaling = cfg.SignalingURL
+	}
+	ws.SetAllowInsecure(cfg.InsecureSignaling)
+	static, _, err := session.LoadOrGenerateStatic(noiseKeyFile(cfg))
+	if err != nil {
+		return "", fmt.Errorf("noise key file: %w", err)
+	}
+	u := approveURL(ws.HubPublicOrigin(signaling), key.SID, static.Public)
+	if u == "" {
+		return "", errors.New("the connection key names no hub or session")
+	}
+	return u, nil
 }
 
 // approveURL builds https://<origin>/go/<session-id>?d=<fp-prefix>, the link

@@ -152,6 +152,12 @@ keys arrive, `run` prints `run: received a push (manual)`, `(auto-approve)` or `
 user whether the keys came by their tap or by auto-approve. The link carries no secret. Format and
 what a vault checks: [`docs/approve-link.md`](https://github.com/winm2m/valet-fs/blob/main/docs/approve-link.md).
 
+**Link first.** The same `run` command with `--print-approve-url` added prints just that URL on
+stdout and exits at once, without joining or waiting (it needs `--resume-key-file`, which fixes the
+daemon identity the link names; it creates the file if it does not exist yet). Run that first, show
+the user the link, then start the real run: it prints the same link once it has joined. This is the
+way to go when you start `run` in the background and cannot read its output while it waits.
+
 Do not background `run` and poll `valetfs ls`: it writes no `runtime.json`, so the CLI cannot
 find it. `serve` is the mode for that.
 

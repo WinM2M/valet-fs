@@ -1,6 +1,6 @@
 # Approve links
 
-Status: v0.7.0. This is an open specification: any vault implementation can
+Status: v0.7.1. This is an open specification: any vault implementation can
 handle these links, and nothing in it names a particular app.
 
 A one-shot `valetfs run` waits for a vault to push the keys it needs. An
@@ -137,3 +137,10 @@ the person as a link right away, say which keys the run asked for (the
 `--wait-for` paths, or "the whole vault" when there are none), and do not wait
 silently. When the run continues, say whether the keys came by the person's
 approval (`manual`) or by auto-approve.
+
+The link can be known before the run starts: the session id is in the
+connection key, the fingerprint is that of the identity in `--resume-key-file`,
+and the origin is what the hub publishes. `valetfs run ... --print-approve-url`
+(v0.7.1) works it out that way, prints it on stdout and exits without joining.
+An agent that starts `run` in the background, and so cannot read its output
+while it waits, should print the link first, show it, and then start the run.

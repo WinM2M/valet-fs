@@ -49,6 +49,15 @@ type wsOptions struct {
 
 // openWSDaemon opens the control-plane session described by cfg and returns it
 // ready to attach to a node.
+// noiseKeyFile is where the v2 identity persists: beside the --resume-key-file,
+// or nowhere (a fresh identity per process) when there is none.
+func noiseKeyFile(cfg *config.Config) string {
+	if cfg.ResumeKeyFile == "" {
+		return ""
+	}
+	return cfg.ResumeKeyFile + ".noise"
+}
+
 func openWSDaemon(cfg *config.Config, d *daemon.Daemon, opt wsOptions) (*wsLink, error) {
 	// Applies to the signaling URL from config and to the one carried inside a
 	// --join key, which is supplied by whoever wrote that key.
@@ -80,11 +89,7 @@ func openWSDaemon(cfg *config.Config, d *daemon.Daemon, opt wsOptions) (*wsLink,
 	// The v2 identity is a separate key in a separate file. Same curve as the
 	// v1 one, which is what makes sharing tempting; sharing would mean a flaw in
 	// either protocol is not confined to that protocol.
-	noiseKeyPath := ""
-	if cfg.ResumeKeyFile != "" {
-		noiseKeyPath = cfg.ResumeKeyFile + ".noise"
-	}
-	staticKey, reusedStatic, err := session.LoadOrGenerateStatic(noiseKeyPath)
+	staticKey, reusedStatic, err := session.LoadOrGenerateStatic(noiseKeyFile(cfg))
 	if err != nil {
 		return nil, fmt.Errorf("noise key file: %w", err)
 	}

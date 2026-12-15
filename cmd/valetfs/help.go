@@ -197,6 +197,9 @@ options:
                                 same session (the hub pins that key). The v2 key
                                 is stored beside it as <path>.noise. Off by
                                 default: a fresh identity per run.
+  --print-approve-url           Print the approve link this run will use and
+                                exit, without joining or waiting. Needs
+                                --resume-key-file (created if missing).
   --env <vault-path>            Inject every KEY=VALUE from a dotenv file.
                                 A bare positional path means the same thing.
   --as NAME=<vault-path>        Inject the whole file body as $NAME.
@@ -231,6 +234,8 @@ approve link:
   shows who asks and for which paths (or the whole vault). It carries no
   secret. When the push arrives it prints "run: received a push (manual)",
   "(auto-approve)" or "(unknown)". Spec: docs/approve-link.md.
+  --print-approve-url (needs --resume-key-file) prints that link on stdout and
+  exits without joining or waiting: show it first, then start the run.
 
 what it does not do:
   No FUSE mount and no WebDAV server: the child process is the only reader, so
