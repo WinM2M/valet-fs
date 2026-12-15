@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -20,6 +21,8 @@ import (
 	"github.com/anomalyco/valet-fs/internal/daemon"
 	"github.com/anomalyco/valet-fs/internal/hardening"
 	"github.com/anomalyco/valet-fs/internal/node"
+	"github.com/anomalyco/valet-fs/internal/session"
+	"github.com/anomalyco/valet-fs/internal/transport/ws"
 	"github.com/anomalyco/valet-fs/internal/vfs"
 )
 
@@ -159,8 +162,9 @@ func run(args []string) {
 		// Mode run makes STATUS say what this process is (instead of looking like
 		// a serve daemon on a host with no frontend) and keeps hub presence from
 		// arming a grace countdown; RunInfo feeds the app's waiting banner.
-		Mode:    node.ModeRun,
-		RunInfo: progress.info,
+		Mode:     node.ModeRun,
+		RunInfo:  progress.info,
+		PushedBy: progress.pushed,
 		Lock: func() {
 			// An explicit LOCK from the app still means what it means: wipe. The
 			// wait below then times out, which is the honest report.
@@ -192,8 +196,22 @@ func run(args []string) {
 	if len(spec.waitFor) > 0 {
 		log.Printf("run: waiting up to %s for %s", spec.timeout, strings.Join(displayVaultPaths(spec.waitFor), ", "))
 	} else {
-		log.Printf("run: waiting up to %s for the first push from the app", spec.timeout)
+		log.Printf("run: waiting up to %s for the first push from your vault (the whole vault)", spec.timeout)
 	}
+
+	// The approve link (docs/approve-link.md): where a person taps to see this
+	// request on their vault and approve it. It names the session and a prefix
+	// of this daemon's fingerprint, and carries no secret. The host is the one
+	// the hub says it is reached by, so a session that joined through an older
+	// hostname still prints the canonical one. Asked off the main path: the
+	// wait below takes its baseline right away, so a vault that pushes while the
+	// hub is slow to answer is never mistaken for what was already there.
+	go func() {
+		if u := approveURL(ws.HubPublicOrigin(link.Signaling), link.SID, link.static.Public); u != "" {
+			progress.setApproveURL(u)
+			log.Printf("run: approve on your vault: %s", u)
+		}
+	}()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
@@ -543,6 +561,13 @@ func (t *runTask) Run(ctx context.Context) (int, error) {
 		}
 	}
 
+	// Say how the keys arrived, before anything else happens: whoever started
+	// this run should be able to tell a push the person tapped from one the
+	// vault sent on its own.
+	if t.Progress != nil {
+		_, _ = fmt.Fprintf(errOut, "run: received a push (%s)\n", pushedByLabel(t.Progress.pushedBy()))
+	}
+
 	// The wait is over. "running" from here on, in report mode too: the
 	// countdown no longer applies and the process is about to exit, which is
 	// what the app takes as completion.
@@ -654,6 +679,11 @@ type runProgress struct {
 	deadline   time.Time
 	waitingFor []string
 	waitAny    bool
+	// approveURL is the link printed for the person; empty until it is built.
+	approveURL string
+	// pushedByV is how the last push arrived (node.PushedManual, PushedAuto or
+	// PushedUnknown); empty before any push.
+	pushedByV string
 }
 
 // newRunProgress starts in the waiting phase with the paths normalised to the
@@ -697,5 +727,74 @@ func (p *runProgress) info() *node.RunInfo {
 		Deadline:   p.deadline,
 		WaitingFor: append([]string{}, p.waitingFor...),
 		WaitAny:    p.waitAny,
+		ApproveURL: p.approveURL,
+		PushedBy:   p.pushedByLocked(),
 	}
+}
+
+// setApproveURL records the link STATUS reports. Nil-safe.
+func (p *runProgress) setApproveURL(u string) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.approveURL = u
+	p.mu.Unlock()
+}
+
+// pushed is the node.Config.PushedBy callback. Nil-safe.
+func (p *runProgress) pushed(by string) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.pushedByV = by
+	p.mu.Unlock()
+}
+
+// pushedBy reports how the last push arrived; node.PushedUnknown before any.
+func (p *runProgress) pushedBy() string {
+	if p == nil {
+		return node.PushedUnknown
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.pushedByLocked()
+}
+
+func (p *runProgress) pushedByLocked() string {
+	if p.pushedByV == "" {
+		return node.PushedUnknown
+	}
+	return p.pushedByV
+}
+
+// pushedByLabel is the word the "received a push" line uses.
+func pushedByLabel(by string) string {
+	switch by {
+	case node.PushedManual:
+		return "manual"
+	case node.PushedAuto:
+		return "auto-approve"
+	}
+	return "unknown"
+}
+
+// approveURL builds https://<origin>/go/<session-id>?d=<fp-prefix>, the link
+// specified in docs/approve-link.md. Empty when the origin or session is
+// unknown, in which case nothing is printed rather than a broken link.
+func approveURL(origin, sid string, daemonPub []byte) string {
+	if origin == "" || sid == "" || len(daemonPub) == 0 {
+		return ""
+	}
+	q := url.Values{"d": {approveFingerprintPrefix(daemonPub)}}
+	return strings.TrimRight(origin, "/") + "/go/" + url.PathEscape(sid) + "?" + q.Encode()
+}
+
+// approveFingerprintPrefix is the first eight characters of the fingerprint
+// the daemon prints at startup ("Daemon identity fingerprint: ABCD-EFGH-…"),
+// dashes removed and lowercased: enough for a vault to tell this daemon from
+// another without making the link long.
+func approveFingerprintPrefix(pub []byte) string {
+	return strings.ToLower(normaliseFingerprint(session.Fingerprint(pub)))[:8]
 }

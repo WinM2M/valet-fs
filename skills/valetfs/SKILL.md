@@ -120,7 +120,7 @@ valetfs serve --join <KEY> \
 - `--grace 604800` (7 days). **The default is 300 seconds** — the daemon unmounts and wipes five
   minutes after the phone disconnects, which surprises everyone once.
 - `--resume-key-file` keeps the E2EE identity across restarts, so no re-pairing.
-- Wait for `Joined session:` in the log, then tell the user to push from the app.
+- Wait for `Joined session:` in the log, then tell the user to push from their vault.
 
 Running a **second** daemon alongside an existing one: give it its own `--runtime-dir`, `--mount`,
 `--git-dir`, and `--resume-key-file`, or the two will fight over the same runtime state. See §4.
@@ -138,6 +138,19 @@ valetfs run --join <KEY> --wait-for fs:/keys/aws.env --timeout 2m \
 It joins, waits for the named paths to be pushed, runs the command with them injected, wipes, and
 exits with the command's exit code (`3` = nothing arrived in time). Without a command it prints
 which paths arrived and their sizes — never values — and exits 0.
+
+**Approve link.** After joining, `run` prints one line to stderr:
+
+```
+run: approve on your vault: https://<hub>/go/<session-id>?d=<fingerprint-prefix>
+```
+
+When you see it, **show that URL to the user as a link right away**, and say which keys the run
+asked for (the `--wait-for` paths, or "the whole vault" when there are none). Do not wait
+silently: the person has to approve on their vault, and the link is how they get there. When the
+keys arrive, `run` prints `run: received a push (manual)`, `(auto-approve)` or `(unknown)`; tell the
+user whether the keys came by their tap or by auto-approve. The link carries no secret. Format and
+what a vault checks: [`docs/approve-link.md`](https://github.com/winm2m/valet-fs/blob/main/docs/approve-link.md).
 
 Do not background `run` and poll `valetfs ls`: it writes no `runtime.json`, so the CLI cannot
 find it. `serve` is the mode for that.
@@ -192,7 +205,7 @@ heap survives (a push re-serves it). With `used == 0` a lock or grace expiry wip
 (newer daemons). If a countdown is armed, secrets are on a deadline — surface that to the user.
 
 **Mode.** STATUS over the session also reports `mode`: `serve` or `run`. A `run` daemon adds
-`run: {phase, deadline_ms, waiting_for, wait_any}` — `phase` is `waiting` (blocked on the push until
+`run: {phase, deadline_ms, waiting_for, wait_any, approve_url, pushed_by}` — `phase` is `waiting` (blocked on the push until
 `deadline_ms`, unix ms) or `running` (command started); `waiting_for` lists vault paths without
 `fs:` (`[]` = first push of anything). It never arms grace and reports `backend: none` by design.
 

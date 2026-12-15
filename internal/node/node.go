@@ -64,6 +64,12 @@ type Config struct {
 	// a callback rather than a value because the phase changes after the node is
 	// built. Ignored in ModeServe.
 	RunInfo func() *RunInfo
+	// PushedBy, when set, is told how the data in each WRITE or BUNDLE frame
+	// came to be sent, as the vault reports it in the optional "pushed_by"
+	// param: PushedManual, PushedAuto, or PushedUnknown when the param is absent
+	// or not one of those (an older app). It is called before the files land, so
+	// a waiter that sees the data can already read how it arrived.
+	PushedBy func(by string)
 }
 
 // Daemon modes reported in STATUS "mode".
@@ -82,6 +88,25 @@ const (
 	RunPhaseRunning = "running"
 )
 
+// How a push came to be sent, as the vault reports it in the "pushed_by" param
+// of WRITE and BUNDLE. See docs/approve-link.md.
+const (
+	PushedManual  = "manual"  // the person approved this push
+	PushedAuto    = "auto"    // the vault pushed without asking (auto-approve)
+	PushedUnknown = "unknown" // absent or unrecognised: an older vault
+)
+
+// PushedByParam reads the optional "pushed_by" param. Anything other than the
+// two known values is PushedUnknown, so a vault cannot put free text into the
+// daemon's log through it.
+func PushedByParam(params map[string]any) string {
+	switch v, _ := params["pushed_by"].(string); v {
+	case PushedManual, PushedAuto:
+		return v
+	}
+	return PushedUnknown
+}
+
 // RunInfo is the one-shot run state STATUS reports under "run".
 type RunInfo struct {
 	Phase string // RunPhaseWaiting | RunPhaseRunning
@@ -95,6 +120,12 @@ type RunInfo struct {
 	WaitingFor []string
 	// WaitAny is true when any one of WaitingFor ends the wait, rather than all.
 	WaitAny bool
+	// ApproveURL is the link the run printed for the person to approve the push
+	// on their vault (docs/approve-link.md). Empty when none was built.
+	ApproveURL string
+	// PushedBy is how the last push arrived: PushedManual, PushedAuto, or
+	// PushedUnknown (also before any push).
+	PushedBy string
 }
 
 // ServeInfo describes which frontend is actually serving the VFS, for STATUS.
@@ -305,6 +336,7 @@ func (n *MemoryNode) register() {
 		if dir := path.Dir(p); dir != "" && dir != "/" {
 			_ = fs.MkdirAll(dir, 0o755)
 		}
+		n.notePushedBy(req.Params)
 		if err := fs.Write(p, data, 0o600); err != nil {
 			return nil, err
 		}
@@ -482,6 +514,7 @@ func (n *MemoryNode) register() {
 		if n.cfg.Remount != nil {
 			n.cfg.Remount()
 		}
+		n.notePushedBy(req.Params)
 		// All at once: a one-shot run waiting on the vault must not see the
 		// first file of a bundle and start its command before the rest land.
 		batch := make([]vfs.File, 0, len(files))
@@ -528,6 +561,13 @@ func toFloat(v any) (float64, bool) {
 	return 0, false
 }
 
+// notePushedBy forwards a push frame's "pushed_by" to the PushedBy hook.
+func (n *MemoryNode) notePushedBy(params map[string]any) {
+	if n.cfg.PushedBy != nil {
+		n.cfg.PushedBy(PushedByParam(params))
+	}
+}
+
 // runStatus renders RunInfo for STATUS. A run node without a RunInfo callback
 // (or one that returns nil) still reports mode "run", just without the detail.
 func (n *MemoryNode) runStatus() map[string]any {
@@ -540,6 +580,10 @@ func (n *MemoryNode) runStatus() map[string]any {
 	}
 	// Never null: the app reads an empty list as "first push of anything".
 	waiting := append([]string{}, ri.WaitingFor...)
+	pushedBy := ri.PushedBy
+	if pushedBy == "" {
+		pushedBy = PushedUnknown
+	}
 	var deadline int64
 	if !ri.Deadline.IsZero() {
 		deadline = ri.Deadline.UnixMilli()
@@ -549,5 +593,7 @@ func (n *MemoryNode) runStatus() map[string]any {
 		"deadline_ms": deadline,
 		"waiting_for": waiting,
 		"wait_any":    ri.WaitAny,
+		"approve_url": ri.ApproveURL,
+		"pushed_by":   pushedBy,
 	}
 }

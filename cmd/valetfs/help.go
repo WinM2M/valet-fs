@@ -186,7 +186,8 @@ options:
                                 it in a commit. Also VALETFS_JOIN.
   --wait-for <vault-path>       Wait until this path is in the vault. Repeatable;
                                 every listed path must arrive before the command
-                                runs. Without it, the first push of any file ends
+                                runs. Optional: without it the run waits for the
+                                whole vault, and the first push of any file ends
                                 the wait.
   --wait-any                    With several --wait-for paths, go as soon as one
                                 arrives instead of all of them.
@@ -223,6 +224,13 @@ examples:
   # pinned this daemon's key).
   valetfs run --join "$KEY" --resume-key-file /run/valetfs/daemon.key \
       --wait-for fs:/keys/aws.env fs:/keys/aws.env -- ./job.sh
+
+approve link:
+  After joining it prints "run: approve on your vault: <url>" on stderr. Show
+  that URL to the person as a link: it opens the request on their vault, which
+  shows who asks and for which paths (or the whole vault). It carries no
+  secret. When the push arrives it prints "run: received a push (manual)",
+  "(auto-approve)" or "(unknown)". Spec: docs/approve-link.md.
 
 what it does not do:
   No FUSE mount and no WebDAV server: the child process is the only reader, so

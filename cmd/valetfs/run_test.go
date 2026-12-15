@@ -625,3 +625,63 @@ func TestRunStatusReportsPhaseDeadlineAndPaths(t *testing.T) {
 		t.Fatalf("phase after the wait = %v, want running", run["phase"])
 	}
 }
+
+// The approve link names the session and the first eight characters of the
+// fingerprint the daemon prints at startup, dashes removed and lowercased, on
+// the hub's public origin. It carries nothing else.
+func TestApproveURL(t *testing.T) {
+	pub := bytes.Repeat([]byte{7}, 32)
+	fp := session.Fingerprint(pub) // e.g. ABCD-EFGH-IJKL-MNOP
+	want := strings.ToLower(strings.ReplaceAll(fp, "-", ""))[:8]
+	if got := approveFingerprintPrefix(pub); got != want {
+		t.Fatalf("prefix = %q, want %q (from %s)", got, want, fp)
+	}
+	got := approveURL("https://hub.example/", "sess01", pub)
+	if got != "https://hub.example/go/sess01?d="+want {
+		t.Fatalf("approveURL = %q", got)
+	}
+	if approveURL("", "sess01", pub) != "" || approveURL("https://hub.example", "", pub) != "" {
+		t.Fatal("approveURL must be empty without an origin or a session")
+	}
+}
+
+// When the push arrives, the run says how: the person's tap, auto-approve, or
+// unknown for an older vault that does not say.
+func TestRunReportsHowThePushArrived(t *testing.T) {
+	for _, tc := range []struct{ by, want string }{
+		{node.PushedManual, "run: received a push (manual)"},
+		{node.PushedAuto, "run: received a push (auto-approve)"},
+		{"", "run: received a push (unknown)"},
+	} {
+		cfg := testConfig(t)
+		cfg.NoServe = true
+		d := startRunDaemon(t, cfg)
+		progress := newRunProgress(nil, false, time.Now().Add(5*time.Second))
+		var errOut bytes.Buffer
+		task := &runTask{
+			FS: d.MemFS(), Addr: d.ControlAddr(), Token: cfg.ControlToken,
+			Timeout: 5 * time.Second, Progress: progress,
+			Out: io.Discard, ErrOut: &errOut, Shutdown: d.Shutdown, Poll: 10 * time.Millisecond,
+		}
+		if tc.by != "" {
+			progress.pushed(tc.by)
+		}
+		done := make(chan error, 1)
+		go func() { _, err := task.Run(context.Background()); done <- err }()
+		time.Sleep(50 * time.Millisecond)
+		_ = d.MemFS().Write("/k.txt", []byte("a"), 0o600)
+		if err := <-done; err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if !strings.Contains(errOut.String(), tc.want) {
+			t.Fatalf("stderr = %q, want %q", errOut.String(), tc.want)
+		}
+		wantBy := tc.by
+		if wantBy == "" {
+			wantBy = node.PushedUnknown
+		}
+		if got := progress.info().PushedBy; got != wantBy {
+			t.Fatalf("RunInfo.PushedBy = %q, want %q", got, wantBy)
+		}
+	}
+}

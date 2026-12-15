@@ -392,3 +392,80 @@ func postJSONWithHeader(endpoint, header, value string, body any, out any) error
 	}
 	return nil
 }
+
+// HubPublicOrigin asks the hub for the origin it wants people to see in links
+// (GET /.well-known/valetfs-hub), so a session that joined through an older
+// hostname still prints the canonical one. It falls back to the origin of
+// hubURL itself on any failure: the answer only shapes a link that carries no
+// secret, so a hub that does not know the endpoint must not stop a run.
+func HubPublicOrigin(hubURL string) string {
+	fallback := originOf(hubURL)
+	if err := checkHubURL(hubURL); err != nil {
+		return fallback
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Get(strings.TrimRight(httpBaseOf(hubURL), "/") + "/.well-known/valetfs-hub")
+	if err != nil {
+		return fallback
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fallback
+	}
+	var body struct {
+		PublicOrigin string `json:"public_origin"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&body); err != nil {
+		return fallback
+	}
+	if o := cleanOrigin(body.PublicOrigin, fallback); o != "" {
+		return o
+	}
+	return fallback
+}
+
+// cleanOrigin accepts a bare http(s) origin — scheme and host, nothing else —
+// and returns it without a trailing slash. Plain http is accepted only when the
+// hub itself was reached over plain http (a loopback hub, or one the person
+// opted into with --insecure-signaling); a hub served over https cannot
+// downgrade the link.
+func cleanOrigin(s, current string) string {
+	u, err := url.Parse(strings.TrimSpace(s))
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return ""
+	}
+	if u.Path != "" && u.Path != "/" {
+		return ""
+	}
+	switch u.Scheme {
+	case "https":
+	case "http":
+		if !strings.HasPrefix(current, "http://") {
+			return ""
+		}
+	default:
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+// httpBaseOf maps a ws(s) hub URL to the http(s) one; http(s) passes through.
+func httpBaseOf(hubURL string) string {
+	switch {
+	case strings.HasPrefix(hubURL, "wss://"):
+		return "https://" + strings.TrimPrefix(hubURL, "wss://")
+	case strings.HasPrefix(hubURL, "ws://"):
+		return "http://" + strings.TrimPrefix(hubURL, "ws://")
+	}
+	return hubURL
+}
+
+// originOf is the scheme://host of a hub URL, in its http(s) form. Empty when
+// the URL does not parse.
+func originOf(hubURL string) string {
+	u, err := url.Parse(httpBaseOf(strings.TrimSpace(hubURL)))
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}

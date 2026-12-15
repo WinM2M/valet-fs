@@ -14,3 +14,14 @@ class_name = "SessionHub"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["SessionHub"]
+
+# Approve links (docs/approve-link.md, signaling/README.md). Neutral by default:
+# empty means links use the request origin and the landing page names no app.
+# A deployment sets its own values, e.g.
+#   wrangler deploy --var PUBLIC_ORIGIN:https://hub.example --var APP_SCHEME:myvault
+[vars]
+PUBLIC_ORIGIN = ""
+APP_NAME = ""
+APP_SCHEME = ""
+APP_STORE_URL = ""
+AASA_APP_IDS = ""

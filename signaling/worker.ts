@@ -34,6 +34,21 @@ export interface Env {
   APNS_KEY_P8?: string;
   APNS_KEY_ID?: string;
   APNS_TEAM_ID?: string;
+  // Approve links (docs/approve-link.md). All optional plain vars; with none set
+  // the hub stays neutral: links use the request origin and the landing page
+  // names no app. See signaling/README.md.
+  //
+  // PUBLIC_ORIGIN: the origin daemons should put in links ("https://hub.example").
+  PUBLIC_ORIGIN?: string;
+  // APP_SCHEME: a vault app's custom URL scheme ("myvault"); enables the
+  // "Open in {APP_NAME}" button. APP_NAME is its display name.
+  APP_SCHEME?: string;
+  APP_NAME?: string;
+  // APP_STORE_URL: an https link where the vault app can be installed.
+  APP_STORE_URL?: string;
+  // AASA_APP_IDS: comma-separated Apple app IDs ("TEAMID.bundle.id") allowed
+  // to open /go/* as universal links. Unset: no apple-app-site-association.
+  AASA_APP_IDS?: string;
 }
 
 const TTL_SECONDS = 300; // 5 minutes
@@ -202,6 +217,9 @@ export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
     const parts = url.pathname.split("/").filter(Boolean);
+
+    const approve = approveRoutes(req, env);
+    if (approve) return approve;
 
     if (req.method === "OPTIONS") {
       return new Response(null, {
@@ -1024,4 +1042,167 @@ export class SessionHub {
       }
     }
   }
+}
+
+
+// --- approve links (docs/approve-link.md) -----------------------------------
+//
+// A one-shot `valetfs run` prints https://<public-origin>/go/<sid>?d=<fp> for a
+// person to tap. The hub's part is small and deliberately neutral: say which
+// origin to use, and serve a landing page that hands the link to a vault app.
+// It never looks the session up, so the page is the same for every id and
+// says nothing about whether a session exists. Everything app-specific comes
+// from deployment vars; with none set, no app is named.
+
+// A session id as randomID() makes it, with room for other hubs' formats. Not
+// a lookup, only a shape check, so nothing odd is ever reflected into HTML.
+const GO_SID = /^[A-Za-z0-9_-]{1,128}$/;
+// The fingerprint prefix: base32 (RFC 4648) characters, lowercased.
+const GO_FP = /^[a-z2-7]{1,16}$/;
+// A custom URL scheme (RFC 3986), minus the ones that would make the button do
+// something other than open an app.
+const APP_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]{0,31}$/;
+const RESERVED_SCHEMES = new Set(["http", "https", "javascript", "data", "file", "blob", "about", "vbscript"]);
+
+/** The origin links should use: PUBLIC_ORIGIN when it is a bare http(s) origin, else the request's. */
+export function publicOrigin(req: Request, env: Env): string {
+  const raw = (env.PUBLIC_ORIGIN || "").trim();
+  if (raw) {
+    try {
+      const u = new URL(raw);
+      if ((u.protocol === "https:" || u.protocol === "http:") && (u.pathname === "/" || u.pathname === "")
+        && !u.search && !u.hash && !u.username && !u.password) {
+        return u.origin;
+      }
+    } catch { /* fall through to the request origin */ }
+  }
+  return new URL(req.url).origin;
+}
+
+function appScheme(env: Env): string {
+  const s = (env.APP_SCHEME || "").trim();
+  if (!APP_SCHEME_RE.test(s) || RESERVED_SCHEMES.has(s.toLowerCase())) return "";
+  return s;
+}
+
+function appStoreURL(env: Env): string {
+  const s = (env.APP_STORE_URL || "").trim();
+  try {
+    if (s && new URL(s).protocol === "https:") return s;
+  } catch { /* not a URL */ }
+  return "";
+}
+
+function htmlEscape(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+}
+
+/** The apple-app-site-association body for AASA_APP_IDS, or null when unset. */
+export function aasaBody(env: Env): unknown | null {
+  const ids = (env.AASA_APP_IDS || "").split(",").map((s) => s.trim()).filter((s) => /^[A-Z0-9]{10}\.[A-Za-z0-9.-]+$/.test(s));
+  if (ids.length === 0) return null;
+  return { applinks: { details: [{ appIDs: ids, components: [{ "/": "/go/*", comment: "approve links" }] }] } };
+}
+
+/** Handles the approve-link routes; null for any other request. */
+export function approveRoutes(req: Request, env: Env): Response | null {
+  if (req.method !== "GET" && req.method !== "HEAD") return null;
+  const url = new URL(req.url);
+  const p = url.pathname;
+
+  if (p === "/.well-known/valetfs-hub") {
+    return new Response(JSON.stringify({ public_origin: publicOrigin(req, env) }), {
+      headers: {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "cache-control": "public, max-age=300",
+        "x-content-type-options": "nosniff",
+      },
+    });
+  }
+
+  if (p === "/.well-known/apple-app-site-association") {
+    const body = aasaBody(env);
+    if (!body) return new Response("not found", { status: 404 });
+    return new Response(JSON.stringify(body), {
+      headers: { "content-type": "application/json", "cache-control": "public, max-age=3600" },
+    });
+  }
+
+  const m = /^\/go\/([^/]+)\/?$/.exec(p);
+  if (!m) return null;
+  const sid = m[1];
+  if (!GO_SID.test(sid)) return new Response("not found", { status: 404 });
+  const d = url.searchParams.get("d") || "";
+  const link = `${publicOrigin(req, env)}/go/${sid}${GO_FP.test(d) ? `?d=${d}` : ""}`;
+  return goPage(link, env);
+}
+
+function goPage(link: string, env: Env): Response {
+  const nonce = randomID();
+  const scheme = appScheme(env);
+  const name = (env.APP_NAME || "").trim() || "your vault app";
+  const store = appStoreURL(env);
+  const actions: string[] = [];
+  let lead: string;
+  if (scheme) {
+    const open = `${scheme}://go?u=${encodeURIComponent(link)}`;
+    lead = "A program is waiting for keys from your vault. Open this request to see who is asking and which keys, then approve or decline.";
+    actions.push(`<a class="btn primary" href="${htmlEscape(open)}">Open in ${htmlEscape(name)}</a>`);
+    if (store) actions.push(`<a class="btn" href="${htmlEscape(store)}" rel="noopener noreferrer">Get ${htmlEscape(name)}</a>`);
+  } else {
+    lead = "A program is waiting for keys from your vault. Open this link in your vault app to see who is asking and which keys, then approve or decline.";
+    actions.push(`<button class="btn primary" id="copy" type="button">Copy link</button>`);
+  }
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="robots" content="noindex">
+<title>Approve a vault request</title>
+<style nonce="${nonce}">
+:root{--bg:#f6f6f4;--card:#fff;--ink:#1b1b1a;--muted:#5d5d58;--line:#deded8;--accent:#1f5eff;--on-accent:#fff}
+@media (prefers-color-scheme: dark){:root{--bg:#121211;--card:#1c1c1b;--ink:#ededea;--muted:#a3a39d;--line:#33332f;--accent:#7aa2ff;--on-accent:#0b0b0a}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px;background:var(--bg);color:var(--ink);font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif}
+main{width:100%;max-width:420px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:24px}
+h1{font-size:20px;margin:0 0 8px}
+p{margin:0 0 16px;color:var(--muted)}
+code{display:block;word-break:break-all;font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:0 0 16px;color:var(--ink)}
+.btn{display:block;width:100%;text-align:center;text-decoration:none;font:inherit;font-weight:600;padding:12px 16px;border-radius:10px;border:1px solid var(--line);background:transparent;color:var(--ink);margin-top:8px;cursor:pointer}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+small{display:block;margin-top:16px;color:var(--muted)}
+</style>
+</head>
+<body>
+<main>
+<h1>Approve a vault request</h1>
+<p>${htmlEscape(lead)}</p>
+<code id="link">${htmlEscape(link)}</code>
+${actions.join("\n")}
+<small>Nothing is shared until you approve it on your vault. This page holds no keys.</small>
+</main>
+${scheme ? "" : `<script nonce="${nonce}">
+document.getElementById("copy").addEventListener("click", function () {
+  var t = document.getElementById("link").textContent, b = this;
+  (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject()).then(
+    function () { b.textContent = "Copied"; },
+    function () { b.textContent = "Select and copy the link above"; });
+});
+</script>`}
+</body>
+</html>`;
+  return new Response(html, {
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "content-security-policy": `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; img-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+      "x-content-type-options": "nosniff",
+      "x-frame-options": "DENY",
+      "referrer-policy": "no-referrer",
+      "cache-control": "no-store",
+      "x-robots-tag": "noindex",
+    },
+  });
 }
