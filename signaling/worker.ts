@@ -1184,7 +1184,12 @@ small{display:block;margin-top:16px;color:var(--muted)}
 ${actions.join("\n")}
 <small>Nothing is shared until you approve it on your vault. This page holds no keys.</small>
 </main>
-${scheme ? "" : `<script nonce="${nonce}">
+${scheme ? `<script nonce="${nonce}">
+// Open the vault app as soon as the page loads, so a tap on the link in a chat
+// app's in-app browser lands in the app without a second tap. The button stays
+// for browsers that refuse a navigation the user did not start.
+location.replace(${JSON.stringify(`${scheme}://go?u=${encodeURIComponent(link)}`).replace(/</g, "\\u003c")});
+</script>` : `<script nonce="${nonce}">
 document.getElementById("copy").addEventListener("click", function () {
   var t = document.getElementById("link").textContent, b = this;
   (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject()).then(
