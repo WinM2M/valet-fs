@@ -186,7 +186,7 @@ func openWSDaemon(cfg *config.Config, d *daemon.Daemon, opt wsOptions) (*wsLink,
 // needs to know the wait has started, not discover later that it was silent.
 func (l *wsLink) printJoined() {
 	fmt.Printf("Joined session: %s\n", l.SID)
-	fmt.Println("The ValetFS app can now push secrets and control this daemon (E2EE).")
+	fmt.Println("Your vault can now push secrets and control this daemon (E2EE).")
 }
 
 // Close tears down the hub socket. `run` deliberately does not call it (the

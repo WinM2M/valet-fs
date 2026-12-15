@@ -119,6 +119,19 @@ injected, wipes, and exits with the command's code. Without a command it prints
 which paths arrived and their sizes and exits 0. `--timeout` (default `2m`)
 bounds the wait; exit `3` means nothing arrived in time.
 
+**Approve link.** After joining, `run` prints one line to stderr:
+
+```
+run: approve on your vault: https://<hub>/go/<session-id>?d=<fingerprint-prefix>
+```
+
+When you see it, **show that URL to the user as a link right away**, and say which keys the run
+asked for (the `--wait-for` paths, or "the whole vault" when there are none). Do not wait
+silently: the person has to approve on their vault, and the link is how they get there. When the
+keys arrive, `run` prints `run: received a push (manual)`, `(auto-approve)` or `(unknown)`; tell the
+user whether the keys came by their tap or by auto-approve. The link carries no secret. Format and
+what a vault checks: [`docs/approve-link.md`](https://github.com/winm2m/valet-fs/blob/main/docs/approve-link.md).
+
 This is the mode with the better consent story — the user pushes for this one
 invocation rather than granting seven days — and the one to prefer when the
 harness gives you a single command. Do not wrap it in `&` and then poll

@@ -140,6 +140,11 @@ injected, wipes, and exits with the command's exit code.
   interrupted). Extract `$?` before anything else if you need to branch on it.
 - It writes no `runtime.json`, so `valetfs ls`/`status`/`exec` will not find it;
   do not background it and poll with the CLI. Use `serve` for that.
+- After joining it prints `run: approve on your vault: <url>`. Show that URL to
+  the user as a link right away, say which keys were requested (the `--wait-for`
+  paths, or "the whole vault" without them), and never wait silently. When the
+  keys arrive it prints `run: received a push (manual)` or `(auto-approve)`; tell
+  the user which. The link carries no secret. Spec: docs/approve-link.md.
 
 ## Operational notes
 

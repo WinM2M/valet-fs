@@ -533,4 +533,112 @@ await test("deleting the session also forgets its push tokens", async () => {
   assert.ok(!st._map.has("push_tokens"));
 });
 
+
+// --- approve links --------------------------------------------------------
+//
+// docs/approve-link.md. The hub only says which origin to use and serves a
+// landing page; it never looks the session up, and names no app unless the
+// deployment configures one.
+
+import worker, { approveRoutes, publicOrigin, aasaBody } from "./worker.ts";
+
+const HUB = "https://old-name.example";
+const get = (path, env = {}) => worker.fetch(new Request(HUB + path), env);
+const SESSION = "0123456789abcdef0123456789abcdef";
+
+await test("well-known reports PUBLIC_ORIGIN, else the request origin", async () => {
+  let r = await get("/.well-known/valetfs-hub");
+  assert.strictEqual(r.status, 200);
+  assert.deepStrictEqual(await r.json(), { public_origin: HUB });
+  r = await get("/.well-known/valetfs-hub", { PUBLIC_ORIGIN: "https://hub.example/" });
+  assert.deepStrictEqual(await r.json(), { public_origin: "https://hub.example" });
+  // Not a bare origin: ignored rather than half-used.
+  for (const bad of ["https://hub.example/path", "ftp://hub.example", "nonsense"]) {
+    assert.strictEqual(publicOrigin(new Request(HUB + "/"), { PUBLIC_ORIGIN: bad }), HUB, bad);
+  }
+});
+
+await test("go page is neutral when no app is configured", async () => {
+  const r = await get(`/go/${SESSION}?d=abcdefgh`);
+  assert.strictEqual(r.status, 200);
+  assert.match(r.headers.get("content-type"), /^text\/html/);
+  const html = await r.text();
+  assert.ok(html.includes("Open this link in your vault app"));
+  assert.ok(html.includes(`${HUB}/go/${SESSION}?d=abcdefgh`), "the page shows the link to copy");
+  assert.ok(html.includes('id="copy"'), "copy button");
+  assert.ok(!/Open in /.test(html), "no app button without APP_SCHEME");
+  assert.ok(!/valetfs|ValetFS/.test(html), "names no app or product");
+  assert.ok(!/https?:\/\/(?!old-name\.example)/.test(html.replace(/<code[\s\S]*?<\/code>/, "")), "no external assets");
+});
+
+await test("go page security headers", async () => {
+  const r = await get(`/go/${SESSION}`);
+  const csp = r.headers.get("content-security-policy") || "";
+  assert.ok(csp.includes("default-src 'none'"));
+  assert.ok(csp.includes("frame-ancestors 'none'"));
+  assert.strictEqual(r.headers.get("x-content-type-options"), "nosniff");
+  assert.strictEqual(r.headers.get("referrer-policy"), "no-referrer");
+  assert.strictEqual(r.headers.get("cache-control"), "no-store");
+  // Every inline style/script carries the per-response nonce.
+  const nonce = /'nonce-([0-9a-f]+)'/.exec(csp)[1];
+  const html = await r.text();
+  for (const tag of html.match(/<(style|script)\b[^>]*>/g)) assert.ok(tag.includes(`nonce="${nonce}"`), tag);
+});
+
+await test("go page with an app configured links into it with the full https link", async () => {
+  const env = {
+    APP_SCHEME: "myvault", APP_NAME: "My Vault", APP_STORE_URL: "https://store.example/app/1",
+    PUBLIC_ORIGIN: "https://hub.example",
+  };
+  const html = await (await get(`/go/${SESSION}?d=abcdefgh`, env)).text();
+  const want = `myvault://go?u=${encodeURIComponent(`https://hub.example/go/${SESSION}?d=abcdefgh`)}`;
+  assert.ok(html.includes(`href="${want}"`), "open button carries the canonical link");
+  assert.ok(html.includes("Open in My Vault"));
+  assert.ok(html.includes('href="https://store.example/app/1"'));
+  // No store URL: no store button.
+  const noStore = await (await get(`/go/${SESSION}`, { APP_SCHEME: "myvault" })).text();
+  assert.ok(noStore.includes("Open in your vault app"));
+  assert.ok(!noStore.includes("store.example"));
+});
+
+await test("go page refuses unsafe app config and never reflects markup", async () => {
+  for (const s of ["javascript", "https", "bad scheme", "x\"><script>"]) {
+    const html = await (await get(`/go/${SESSION}`, { APP_SCHEME: s })).text();
+    assert.ok(!html.includes("Open in"), `scheme ${s} must be ignored`);
+  }
+  const html = await (await get(`/go/${SESSION}`, {
+    APP_SCHEME: "v", APP_NAME: "<b>x</b>", APP_STORE_URL: "javascript:alert(1)",
+  })).text();
+  assert.ok(html.includes("Open in &lt;b&gt;x&lt;/b&gt;"));
+  assert.ok(!html.includes("javascript:alert"));
+  // A malformed d is dropped, not echoed.
+  const d = await (await get(`/go/${SESSION}?d=%3Cscript%3E`)).text();
+  assert.ok(!d.includes("<script>alert") && !d.includes("?d=%3C") && !d.includes("?d=<"));
+});
+
+await test("go page is the same for any session id and never touches storage", async () => {
+  // env has no KV or DO bindings: a lookup would throw.
+  const a = await (await get(`/go/${SESSION}`)).text();
+  const b = await (await get(`/go/${"f".repeat(32)}`)).text();
+  const strip = (h) => h.replace(/[0-9a-f]{32}/g, "X");
+  assert.strictEqual(strip(a), strip(b));
+  assert.strictEqual((await get("/go/bad%20id")).status, 404);
+});
+
+await test("apple-app-site-association only when AASA_APP_IDS is set", async () => {
+  assert.strictEqual((await get("/.well-known/apple-app-site-association")).status, 404);
+  const r = await get("/.well-known/apple-app-site-association", { AASA_APP_IDS: "ABCDE12345.com.example.vault, junk" });
+  assert.strictEqual(r.status, 200);
+  const body = await r.json();
+  assert.deepStrictEqual(body.applinks.details[0].appIDs, ["ABCDE12345.com.example.vault"]);
+  assert.deepStrictEqual(body.applinks.details[0].components[0]["/"], "/go/*");
+  assert.strictEqual(aasaBody({ AASA_APP_IDS: "" }), null);
+});
+
+await test("approve routes leave every other request alone", () => {
+  assert.strictEqual(approveRoutes(new Request(HUB + "/ws/sessions", { method: "POST" }), {}), null);
+  assert.strictEqual(approveRoutes(new Request(HUB + "/go/x", { method: "POST" }), {}), null);
+  assert.strictEqual(approveRoutes(new Request(HUB + "/sessions/abc/offer"), {}), null);
+});
+
 console.log(`\nSessionHub: ${passed}/${passed} 통과`);

@@ -189,13 +189,34 @@ arrived from the phone, run the command with them injected (exactly like `exec`)
 wipe, and exit with the command's exit code.
 
 * `--wait-for` repeats; every listed path must arrive before the command starts.
-  Without it, the first push of any file ends the wait.
+  Optional: without it, the run waits for the whole vault, and the first push
+  of any file ends the wait.
 * `--wait-any` proceeds as soon as one of the listed paths arrives.
 * `--timeout 2m` (default) bounds the wait. Accepts `120s`, `2m` or bare seconds.
 * No command: `valetfs run --join <KEY> --wait-for fs:/keys/aws.env` prints the
   paths that arrived and their sizes (never their values) and exits 0.
 * Exit codes: `0` done, `<child code>` the child's own, `3` the wait timed out,
   `130` interrupted, `2` a bad command line, `1` anything else.
+
+**Approve link.** After joining, `run` prints
+
+```
+run: approve on your vault: https://<hub>/go/<session-id>?d=<fingerprint-prefix>
+```
+
+so the person can open the request on their vault in one tap, see who asks and
+for which keys, and approve it. The link carries no secret; its host is the
+hub's public origin (`GET /.well-known/valetfs-hub`). When the push arrives the
+run prints `run: received a push (manual)`, `(auto-approve)` or `(unknown)`, and
+STATUS reports `run.approve_url` and `run.pushed_by`. The format, what a vault
+must verify, and the `pushed_by` wire field are in
+[`docs/approve-link.md`](docs/approve-link.md); hub configuration is in
+[`signaling/README.md`](signaling/README.md).
+
+An agent that runs this should show the URL to the user as a link right away,
+say which keys were requested (or "the whole vault" without `--wait-for`), never
+wait silently, and afterwards say whether the keys came by the user's tap or by
+auto-approve.
 
 What it deliberately does **not** do: no FUSE mount, no WebDAV server (the child
 process is the only reader), no `runtime.json` (a two-minute process must not
